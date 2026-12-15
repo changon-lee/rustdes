@@ -45,17 +45,30 @@ pub(crate) type Queue = DHeap<4>;
 /// bucket stays in push order and bucket 0 pops FIFO without storing a sequence
 /// number. Keys never go below `last`: the engine only pops at the current time
 /// and only pushes at or after it.
+///
+/// Bucket 0 is a Vec read from `head`, and each bucket keeps its smallest key,
+/// so a refill moves every entry once without scanning for the minimum first.
 pub(crate) struct Radix {
     last: u64,
-    b0: VecDeque<Entry>,
+    b0: Vec<Entry>,
+    head: usize,
     buckets: [Vec<Entry>; 64],
+    mins: [u64; 64],
     mask: u64,
     len: usize,
 }
 
 impl Radix {
     pub fn new(now_key: u64) -> Self {
-        Radix { last: now_key, b0: VecDeque::new(), buckets: std::array::from_fn(|_| Vec::new()), mask: 0, len: 0 }
+        Radix {
+            last: now_key,
+            b0: Vec::new(),
+            head: 0,
+            buckets: std::array::from_fn(|_| Vec::new()),
+            mins: [u64::MAX; 64],
+            mask: 0,
+            len: 0,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -63,23 +76,29 @@ impl Radix {
     }
 
     #[inline(always)]
+    fn file(&mut self, e: Entry) {
+        let x = e.key ^ self.last;
+        if x == 0 {
+            self.b0.push(e);
+        } else {
+            let i = (63 - x.leading_zeros()) as usize & 63;
+            self.buckets[i].push(e);
+            self.mins[i] = self.mins[i].min(e.key);
+            self.mask |= 1 << i;
+        }
+    }
+
+    #[inline(always)]
     pub fn push(&mut self, e: Entry) {
         debug_assert!(e.key >= self.last);
         self.len += 1;
-        let x = e.key ^ self.last;
-        if x == 0 {
-            self.b0.push_back(e);
-        } else {
-            let i = 63 - x.leading_zeros();
-            self.buckets[i as usize].push(e);
-            self.mask |= 1 << i;
-        }
+        self.file(e);
     }
 
     /// Pop the first entry if its key is below `limit`.
     #[inline(always)]
     pub fn pop_before(&mut self, limit: u64) -> Option<Entry> {
-        if self.b0.is_empty() {
+        if self.head == self.b0.len() {
             if !self.refill(limit) {
                 return None;
             }
@@ -87,33 +106,30 @@ impl Radix {
             return None;
         }
         self.len -= 1;
-        self.b0.pop_front()
+        let e = self.b0[self.head];
+        self.head += 1;
+        Some(e)
     }
 
     /// Move the first non-empty bucket down, if its smallest key is below `limit`.
     #[inline(never)]
     fn refill(&mut self, limit: u64) -> bool {
+        self.b0.clear();
+        self.head = 0;
         if self.mask == 0 {
             return false;
         }
         let i = self.mask.trailing_zeros() as usize;
-        let mut bucket = std::mem::take(&mut self.buckets[i]);
-        let min = bucket.iter().map(|e| e.key).min().unwrap();
+        let min = self.mins[i];
         if min >= limit {
-            self.buckets[i] = bucket;
             return false;
         }
+        let mut bucket = std::mem::take(&mut self.buckets[i]);
+        self.mins[i] = u64::MAX;
         self.mask &= !(1 << i);
         self.last = min;
         for &e in &bucket {
-            let x = e.key ^ min;
-            if x == 0 {
-                self.b0.push_back(e);
-            } else {
-                let j = 63 - x.leading_zeros();
-                self.buckets[j as usize].push(e);
-                self.mask |= 1 << j;
-            }
+            self.file(e);
         }
         bucket.clear();
         self.buckets[i] = bucket;
@@ -122,23 +138,26 @@ impl Radix {
 
     /// Remove every entry, leaving `last` (and so the clock's floor) alone.
     pub fn drain(&mut self) -> Vec<Entry> {
-        let mut all: Vec<Entry> = self.b0.drain(..).collect();
+        let mut all: Vec<Entry> = self.b0.drain(self.head..).collect();
+        self.b0.clear();
+        self.head = 0;
         for b in &mut self.buckets {
             all.append(b);
         }
+        self.mins = [u64::MAX; 64];
         self.mask = 0;
         self.len = 0;
         all
     }
 
     pub fn peek_key(&self) -> Option<u64> {
-        if !self.b0.is_empty() {
+        if self.head < self.b0.len() {
             return Some(self.last);
         }
         if self.mask == 0 {
             return None;
         }
-        self.buckets[self.mask.trailing_zeros() as usize].iter().map(|e| e.key).min()
+        Some(self.mins[self.mask.trailing_zeros() as usize])
     }
 }
 
@@ -320,6 +339,38 @@ mod tests {
         }
         for &t in &ts {
             assert_eq!(time(key(t)), t + 0.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod probe {
+    use super::*;
+    use std::time::Instant;
+
+    /// The clock workload's queue traffic alone: 1000 entries, each popped and
+    /// pushed back d later, 300k times. Run with
+    /// `cargo test --release --lib probe -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn clock_traffic() {
+        for _ in 0..3 {
+            let mut q = Queue::new(key(0.0));
+            for i in 0..1000u32 {
+                q.push(Entry { key: key(0.0), target: i, token: 0 });
+            }
+            let start = Instant::now();
+            let mut n = 0u64;
+            while let Some(e) = q.pop_before(u64::MAX) {
+                n += 1;
+                if n > 300_000 {
+                    continue;
+                }
+                let d = 1.0 + (e.target % 7) as f64 * 0.1;
+                q.push(Entry { key: key(time(e.key) + d), target: e.target, token: 0 });
+            }
+            let el = start.elapsed();
+            println!("{} pops in {:?}: {:.1} ns/pop+push", n, el, el.as_nanos() as f64 / n as f64);
         }
     }
 }
