@@ -15,6 +15,114 @@ use std::time::Instant;
 
 use dse::{Container, Error, Event, PreemptiveResource, Resource, Sim, Store};
 
+/// With `--features count-allocs`, count allocations so a sample can report them.
+#[cfg(feature = "count-allocs")]
+mod counting {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    pub static ALLOCS: AtomicU64 = AtomicU64::new(0);
+
+    pub struct Counting;
+
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            ALLOCS.fetch_add(1, Relaxed);
+            unsafe { System.alloc(l) }
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            unsafe { System.dealloc(p, l) }
+        }
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+            ALLOCS.fetch_add(1, Relaxed);
+            unsafe { System.realloc(p, l, n) }
+        }
+    }
+
+    #[global_allocator]
+    static GLOBAL: Counting = Counting;
+}
+
+fn allocs() -> u64 {
+    #[cfg(feature = "count-allocs")]
+    return counting::ALLOCS.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(feature = "count-allocs"))]
+    0
+}
+
+/// `--profile FILE`: sample the main thread's instruction pointer from a helper
+/// thread (suspend, read context, resume) while the workloads run, and write
+/// one relative virtual address per line. bench/profile.py symbolizes them.
+#[cfg(windows)]
+mod sampler {
+    use std::ffi::c_void;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    type Handle = *mut c_void;
+
+    #[repr(C, align(16))]
+    struct Context([u8; 1232]);
+
+    unsafe extern "system" {
+        fn GetCurrentThread() -> Handle;
+        fn GetCurrentProcess() -> Handle;
+        fn DuplicateHandle(sp: Handle, s: Handle, tp: Handle, t: *mut Handle, access: u32, inherit: i32, opts: u32) -> i32;
+        fn SuspendThread(h: Handle) -> u32;
+        fn ResumeThread(h: Handle) -> u32;
+        fn GetThreadContext(h: Handle, ctx: *mut Context) -> i32;
+        fn GetModuleHandleW(name: *const u16) -> Handle;
+    }
+
+    struct Send_(Handle);
+    unsafe impl Send for Send_ {}
+
+    pub struct Sampler {
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<Vec<usize>>>,
+    }
+
+    impl Sampler {
+        pub fn start(interval: Duration) -> Sampler {
+            let mut h: Handle = std::ptr::null_mut();
+            unsafe { DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &mut h, 0, 0, 2) };
+            let base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
+            let (stop, flag) = (Arc::new(AtomicBool::new(false)), Send_(h));
+            let st = stop.clone();
+            let thread = std::thread::spawn(move || {
+                let flag = flag;
+                let mut out = Vec::new();
+                let mut ctx = Box::new(Context([0; 1232]));
+                while !st.load(Ordering::Relaxed) {
+                    let until = Instant::now() + interval;
+                    while Instant::now() < until {
+                        std::hint::spin_loop();
+                    }
+                    unsafe {
+                        if SuspendThread(flag.0) == u32::MAX {
+                            break;
+                        }
+                        ctx.0[0x30..0x34].copy_from_slice(&0x0010_0001u32.to_le_bytes()); // CONTEXT_CONTROL
+                        if GetThreadContext(flag.0, &mut *ctx) != 0 {
+                            let rip = usize::from_le_bytes(ctx.0[0xF8..0x100].try_into().unwrap());
+                            out.push(rip.wrapping_sub(base));
+                        }
+                        ResumeThread(flag.0);
+                    }
+                }
+                out
+            });
+            Sampler { stop, thread: Some(thread) }
+        }
+
+        pub fn finish(mut self) -> Vec<usize> {
+            self.stop.store(true, Ordering::Relaxed);
+            self.thread.take().unwrap().join().unwrap()
+        }
+    }
+}
+
 struct Tables {
     bank_gaps: Vec<Vec<f64>>,
     bank_service: Vec<Vec<f64>>,
@@ -356,6 +464,10 @@ fn main() {
     let warmup: usize = arg(&args, "--warmup").map_or(1, |v| v.parse().unwrap());
     let only = arg(&args, "--only");
     let style = arg(&args, "--style").unwrap_or_else(|| "both".into());
+    #[cfg(windows)]
+    let profile = arg(&args, "--profile");
+    #[cfg(windows)]
+    let mut sampler = None;
     for (name, wait_side, timeout_side) in WORKLOADS {
         if only.as_ref().is_some_and(|o| !o.split(',').any(|w| w == name)) {
             continue;
@@ -371,6 +483,11 @@ fn main() {
             }
             let mut samples = Vec::new();
             let mut result = None;
+            let allocs_before = allocs();
+            #[cfg(windows)]
+            if profile.is_some() && sampler.is_none() {
+                sampler = Some(sampler::Sampler::start(std::time::Duration::from_micros(20)));
+            }
             for _ in 0..reps {
                 let start = Instant::now();
                 let out = black_box(run(tables));
@@ -380,13 +497,21 @@ fn main() {
                 result = Some(bits);
             }
             let (now, count, check) = result.unwrap();
+            let allocs_per_rep = (allocs() - allocs_before) / reps.max(1) as u64;
             let samples: Vec<String> = samples.iter().map(|s| format!("{s:.4}")).collect();
             println!(
-                "{{\"workload\": \"{name}\", \"style\": \"{side}\", \"samples_ms\": [{}], \"result\": [{:?}, {count}, {:?}]}}",
+                "{{\"workload\": \"{name}\", \"style\": \"{side}\", \"samples_ms\": [{}], \"result\": [{:?}, {count}, {:?}], \"allocs\": {allocs_per_rep}}}",
                 samples.join(", "),
                 f64::from_bits(now),
                 f64::from_bits(check)
             );
         }
+    }
+    #[cfg(windows)]
+    if let (Some(path), Some(s)) = (profile, sampler) {
+        let rvas = s.finish();
+        let text: String = rvas.iter().map(|r| format!("{r:x}\n")).collect();
+        std::fs::write(&path, text).unwrap();
+        eprintln!("{} samples written to {path}", rvas.len());
     }
 }

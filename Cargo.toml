@@ -12,6 +12,8 @@ name = "dse"
 # Queue bakeoff variants. The default is the radix queue.
 queue-binary = []
 queue-quad = []
+# Bench only: count heap allocations and report them per sample.
+count-allocs = []
 
 [profile.release]
 codegen-units = 1
