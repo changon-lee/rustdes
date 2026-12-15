@@ -1,0 +1,17 @@
+[package]
+name = "dse-rs"
+version = "0.1.0"
+edition = "2024"
+description = "Discrete-event simulation whose processes are async Rust"
+publish = false
+
+[lib]
+name = "dse"
+
+[features]
+# Queue bakeoff variants. The default is the radix queue.
+queue-binary = []
+queue-quad = []
+
+[profile.release]
+codegen-units = 1

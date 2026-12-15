@@ -1,0 +1,177 @@
+//! `any_of` and `all_of`: one event over several.
+
+use std::rc::Rc;
+
+use crate::engine::{EvKind, EvState, Inner};
+use crate::error::Error;
+use crate::event::{Waitable, into_future, lifecycle, sealed};
+
+mod set_sealed {
+    pub trait Sealed {}
+}
+
+/// A group of waitables for `Sim::any_of` and `Sim::all_of`: a tuple of up to
+/// eight (of any mix of types), or a `Vec` of one type. Elements may be
+/// borrowed (`&req`), so a condition does not need to own what it watches.
+pub trait EventSet: set_sealed::Sealed {
+    /// `any_of`'s value: for each element, `Some(value)` if it was processed by
+    /// the time the condition triggered.
+    type AnyOutput;
+    /// `all_of`'s value: every element's value.
+    type AllOutput;
+    #[doc(hidden)]
+    fn each(&self, f: &mut dyn FnMut(&Rc<Inner>, u32));
+    #[doc(hidden)]
+    fn read_any(&self, snap: u64) -> Self::AnyOutput;
+    #[doc(hidden)]
+    fn read_all(&self) -> Self::AllOutput;
+}
+
+/// Whether event `ev` was processed, successfully, no later than `snap`.
+#[inline]
+fn done_by(inner: &Inner, ev: u32, snap: u64) -> bool {
+    let s = &inner.st().events[ev as usize];
+    s.state == EvState::Processed && s.ok && s.stamp <= snap
+}
+
+macro_rules! tuple_set {
+    ($($W:ident $i:tt),+) => {
+        impl<$($W: Waitable),+> set_sealed::Sealed for ($($W,)+) {}
+        impl<$($W: Waitable),+> EventSet for ($($W,)+) {
+            type AnyOutput = ($(Option<$W::Output>,)+);
+            type AllOutput = ($($W::Output,)+);
+            fn each(&self, f: &mut dyn FnMut(&Rc<Inner>, u32)) {
+                $(f(self.$i.engine(), self.$i.slot());)+
+            }
+            fn read_any(&self, snap: u64) -> Self::AnyOutput {
+                ($(if done_by(self.$i.engine(), self.$i.slot(), snap) { Some(self.$i.output()) } else { None },)+)
+            }
+            fn read_all(&self) -> Self::AllOutput {
+                ($(self.$i.output(),)+)
+            }
+        }
+    };
+}
+
+tuple_set!(A 0);
+tuple_set!(A 0, B 1);
+tuple_set!(A 0, B 1, C 2);
+tuple_set!(A 0, B 1, C 2, D 3);
+tuple_set!(A 0, B 1, C 2, D 3, E 4);
+tuple_set!(A 0, B 1, C 2, D 3, E 4, F 5);
+tuple_set!(A 0, B 1, C 2, D 3, E 4, F 5, G 6);
+tuple_set!(A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7);
+
+impl<W: Waitable> set_sealed::Sealed for Vec<W> {}
+
+impl<W: Waitable> EventSet for Vec<W> {
+    type AnyOutput = Vec<Option<W::Output>>;
+    type AllOutput = Vec<W::Output>;
+    fn each(&self, f: &mut dyn FnMut(&Rc<Inner>, u32)) {
+        for w in self {
+            f(w.engine(), w.slot());
+        }
+    }
+    fn read_any(&self, snap: u64) -> Self::AnyOutput {
+        self.iter().map(|w| done_by(w.engine(), w.slot(), snap).then(|| w.output())).collect()
+    }
+    fn read_all(&self) -> Self::AllOutput {
+        self.iter().map(|w| w.output()).collect()
+    }
+}
+
+/// Build the condition's event: trigger it now if its outcome is already
+/// decided, else register it on the children still to come.
+pub(crate) fn new_condition<S: EventSet>(inner: &Rc<Inner>, set: &S, all: bool) -> u32 {
+    let ev = inner.alloc_event(if all { EvKind::AllOf } else { EvKind::AnyOf }, 1);
+    let (mut count, mut done) = (0u32, 0u32);
+    let mut failed: Option<Error> = None;
+    set.each(&mut |eng, child| {
+        assert!(Rc::ptr_eq(eng, inner), "dse: a condition's events must belong to its simulation");
+        count += 1;
+        let s = &inner.st().events[child as usize];
+        if failed.is_none() && s.state == EvState::Processed {
+            if s.ok {
+                done += 1;
+            } else {
+                failed = Some(unsafe { s.value.get::<Error>() }.clone());
+            }
+        }
+    });
+    if let Some(e) = failed {
+        inner.fail(ev, e);
+    } else if count == 0 || if all { done == count } else { done > 0 } {
+        inner.trigger(ev, true);
+    } else {
+        inner.st().events[ev as usize].aux = if all { count - done } else { 1 };
+        set.each(&mut |_, child| {
+            if inner.state(child) != EvState::Processed {
+                inner.add_cond_waiter(child, ev);
+            }
+        });
+    }
+    ev
+}
+
+/// Succeeds when any of its events succeeded, with `Some(value)` for each event
+/// processed by then. Fails when one of its events fails first. An empty set
+/// succeeds at once.
+pub struct AnyOf<S: EventSet> {
+    pub(crate) inner: Rc<Inner>,
+    pub(crate) ev: u32,
+    pub(crate) set: S,
+}
+
+/// Succeeds when all of its events succeeded, with all their values. Fails when
+/// one of its events fails.
+pub struct AllOf<S: EventSet> {
+    pub(crate) inner: Rc<Inner>,
+    pub(crate) ev: u32,
+    pub(crate) set: S,
+}
+
+macro_rules! condition {
+    ($name:ident, $out:ident, $read:ident) => {
+        impl<S: EventSet> $name<S> {
+            /// The events this condition watches.
+            pub fn events(&self) -> &S {
+                &self.set
+            }
+
+            lifecycle!(inner; ev);
+        }
+
+        impl<S: EventSet> Drop for $name<S> {
+            fn drop(&mut self) {
+                self.inner.release(self.ev);
+            }
+        }
+
+        impl<S: EventSet> sealed::Sealed for $name<S> {}
+
+        impl<S: EventSet> Waitable for $name<S> {
+            type Output = S::$out;
+            #[inline]
+            fn engine(&self) -> &Rc<Inner> {
+                &self.inner
+            }
+            #[inline]
+            fn slot(&self) -> u32 {
+                self.ev
+            }
+            #[inline]
+            fn output(&self) -> S::$out {
+                let snap = self.inner.st().events[self.ev as usize].snap;
+                let _ = snap;
+                condition!(@read self, snap, $read)
+            }
+        }
+
+        into_future!(impl[S: EventSet + Unpin] $name<S>);
+    };
+    (@read $self:ident, $snap:ident, read_any) => { $self.set.read_any($snap) };
+    (@read $self:ident, $snap:ident, read_all) => { $self.set.read_all() };
+}
+
+condition!(AnyOf, AnyOutput, read_any);
+condition!(AllOf, AllOutput, read_all);
