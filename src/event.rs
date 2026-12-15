@@ -65,7 +65,7 @@ impl<W> Wait<W> {
 impl<W: Waitable + Unpin> Future for Wait<W> {
     type Output = Result<W::Output, Error>;
 
-    #[inline]
+    #[inline(always)]
     fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = &mut *self;
         let inner = this.w.engine();
@@ -294,7 +294,7 @@ pub struct Sleep<'a> {
 impl Future for Sleep<'_> {
     type Output = Result<(), Interrupt>;
 
-    #[inline]
+    #[inline(always)]
     fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
         if !self.registered {
             self.registered = true;

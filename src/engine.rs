@@ -18,6 +18,18 @@ use crate::value::ValueBox;
 
 pub(crate) const NONE: u32 = u32::MAX;
 
+#[cold]
+#[inline(never)]
+fn outside_process() -> ! {
+    panic!("dse: a simulation wait was awaited outside a process")
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn bad_delay(delay: f64) -> ! {
+    panic!("dse: a delay must be >= 0, got {delay}")
+}
+
 // Queue entry kinds, in the top two bits of `Entry::target`.
 const WAKE: u32 = 0; // resume process `idx` if its token still equals `token`
 const FIRE: u32 = 1; // process event `idx`: wake its waiters
@@ -170,7 +182,7 @@ impl Inner {
     // --- the run loop ---------------------------------------------------------
 
     /// Process the first entry if it is due before `limit`. Returns whether it did.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn step_before(&self, limit: u64) -> bool {
         let st = self.st();
         let Some(e) = st.queue.pop_before(limit) else { return false };
@@ -189,6 +201,12 @@ impl Inner {
         true
     }
 
+    /// Process every entry due before `limit`.
+    #[inline(never)]
+    pub(crate) fn run_before(&self, limit: u64) {
+        while self.step_before(limit) {}
+    }
+
     pub(crate) fn peek(&self) -> f64 {
         self.st().queue.peek_key().map_or(f64::INFINITY, queue::time)
     }
@@ -203,7 +221,7 @@ impl Inner {
     }
 
     /// Poll process `pid` once.
-    #[inline]
+    #[inline(always)]
     fn resume(&self, pid: u32) {
         let st = self.st();
         let p = &mut st.procs[pid as usize];
@@ -215,14 +233,17 @@ impl Inner {
         let ready = unsafe { Pin::new_unchecked(&mut *task) }.poll_task(self, ev).is_ready();
         let st = self.st();
         st.current = outer;
-        let left = st.interrupt.take();
+        if st.interrupt.is_some() {
+            // Delivered while the process waited on something that never looked.
+            drop(st.interrupt.take());
+        }
         if ready {
             self.retire(pid);
         }
-        drop(left);
     }
 
     /// Free the slot of a finished process.
+    #[inline(never)]
     fn retire(&self, pid: u32) {
         let st = self.st();
         let p = &mut st.procs[pid as usize];
@@ -234,6 +255,7 @@ impl Inner {
     }
 
     /// Process a triggered event: wake its waiters in the order they came.
+    #[inline(never)]
     fn fire(&self, ev: u32) {
         let st = self.st();
         st.stamp += 1;
@@ -400,7 +422,9 @@ impl Inner {
 
     /// A new event that is already triggered with `v` and fires `delay` from now.
     pub(crate) fn timeout<T>(&self, delay: f64, v: T) -> u32 {
-        assert!(delay >= 0.0, "dse: a delay must be >= 0, got {delay}");
+        if !(delay >= 0.0) {
+            bad_delay(delay);
+        }
         let ev = self.alloc_event(EvKind::Plain, 2);
         let st = self.st();
         let snap = st.stamp;
@@ -431,12 +455,14 @@ impl Inner {
     #[inline(always)]
     fn current(st: &State) -> u32 {
         let pid = st.current;
-        assert!(pid != NONE, "dse: a simulation wait was awaited outside a process");
+        if pid == NONE {
+            outside_process();
+        }
         pid
     }
 
     /// Make the current process wait for event `ev`.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn wait_on(&self, ev: u32) {
         let st = self.st();
         let pid = Self::current(st);
@@ -460,9 +486,11 @@ impl Inner {
     }
 
     /// Make the current process wait `delay` time units.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn sleep(&self, delay: f64) {
-        assert!(delay >= 0.0, "dse: a delay must be >= 0, got {delay}");
+        if !(delay >= 0.0) {
+            bad_delay(delay);
+        }
         let st = self.st();
         let pid = Self::current(st);
         let p = &mut st.procs[pid as usize];
@@ -475,7 +503,8 @@ impl Inner {
     /// The interrupt being delivered to the polled process, if any.
     #[inline(always)]
     pub(crate) fn take_interrupt(&self) -> Option<Interrupt> {
-        self.st().interrupt.take()
+        let st = self.st();
+        if st.interrupt.is_none() { None } else { st.interrupt.take() }
     }
 
     // --- processes ------------------------------------------------------------

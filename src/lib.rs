@@ -112,7 +112,7 @@ impl Sim {
     /// out of `run`; the simulation should not be used afterwards.
     pub fn run(&self) {
         self.inner.assert_outside_process();
-        while self.inner.step_before(u64::MAX) {}
+        self.inner.run_before(u64::MAX);
     }
 
     /// Process every entry before `time`, then set the clock to `time`.
@@ -123,7 +123,7 @@ impl Sim {
         self.inner.assert_outside_process();
         assert!(time >= self.now(), "dse: run_until({time}) is before now ({})", self.now());
         let limit = queue::key(time);
-        while self.inner.step_before(limit) {}
+        self.inner.run_before(limit);
         self.inner.st().now = time;
     }
 
