@@ -655,12 +655,13 @@ impl Inner {
                     tasks.push((t, p.event));
                 }
             }
-            let mut fired = Vec::new();
-            while let Some(e) = st.queue.pop_before(u64::MAX) {
-                if e.target >> KIND_SHIFT == FIRE {
-                    fired.push(e.target & IDX_MASK);
-                }
-            }
+            let fired: Vec<u32> = st
+                .queue
+                .drain()
+                .into_iter()
+                .filter(|e| e.target >> KIND_SHIFT == FIRE)
+                .map(|e| e.target & IDX_MASK)
+                .collect();
             let pending = std::mem::take(&mut st.pending);
             st.free_pending.clear();
             if tasks.is_empty() && fired.is_empty() && pending.is_empty() {

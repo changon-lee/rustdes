@@ -120,6 +120,17 @@ impl Radix {
         true
     }
 
+    /// Remove every entry, leaving `last` (and so the clock's floor) alone.
+    pub fn drain(&mut self) -> Vec<Entry> {
+        let mut all: Vec<Entry> = self.b0.drain(..).collect();
+        for b in &mut self.buckets {
+            all.append(b);
+        }
+        self.mask = 0;
+        self.len = 0;
+        all
+    }
+
     pub fn peek_key(&self) -> Option<u64> {
         if !self.b0.is_empty() {
             return Some(self.last);
@@ -233,6 +244,13 @@ impl<const D: usize> DHeap<D> {
             self.heap[i] = last;
         }
         Entry { key: top.key, target: top.target, token: top.token }
+    }
+
+    /// Remove every entry, leaving `cur` alone.
+    pub fn drain(&mut self) -> Vec<Entry> {
+        let mut all: Vec<Entry> = self.ring.drain(..).collect();
+        all.extend(self.heap.drain(..).map(|h| Entry { key: h.key, target: h.target, token: h.token }));
+        all
     }
 
     pub fn peek_key(&self) -> Option<u64> {
