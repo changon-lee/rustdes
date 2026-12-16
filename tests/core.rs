@@ -621,6 +621,49 @@ fn dropping_the_simulation_drops_its_pending_processes() {
 }
 
 #[test]
+fn many_live_futures_of_many_sizes_keep_their_own_state() {
+    // Thousands of futures of 16 to 4100 bytes alive at once, some finishing
+    // and their memory serving later ones: each still sees only its own data.
+    fn spawn<const N: usize>(sim: &Sim, k: u64, bad: &Rc<std::cell::Cell<u32>>) {
+        let (s, bad) = (sim.clone(), bad.clone());
+        let mut data = [0u64; N];
+        for (j, x) in data.iter_mut().enumerate() {
+            *x = k * 1_000_003 + j as u64;
+        }
+        sim.process(async move {
+            for round in 0..3 {
+                s.wait(1.0 + (k % 5) as f64).await?;
+                let data = std::hint::black_box(&mut data);
+                for (j, x) in data.iter_mut().enumerate() {
+                    if *x != k * 1_000_003 + j as u64 + round {
+                        bad.set(bad.get() + 1);
+                    }
+                    *x += 1;
+                }
+            }
+            Ok(())
+        });
+    }
+    let sim = Sim::new();
+    let bad = Rc::new(std::cell::Cell::new(0));
+    for k in 0..3000u64 {
+        match k % 6 {
+            0 => spawn::<1>(&sim, k, &bad),
+            1 => spawn::<5>(&sim, k, &bad),
+            2 => spawn::<13>(&sim, k, &bad),
+            3 => spawn::<40>(&sim, k, &bad),
+            4 => spawn::<300>(&sim, k, &bad),
+            _ => spawn::<513>(&sim, k, &bad), // past the pool: boxed
+        }
+        if k % 7 == 0 {
+            sim.run_until(sim.now() + 1.5);
+        }
+    }
+    sim.run();
+    assert_eq!(bad.get(), 0);
+}
+
+#[test]
 fn a_finished_process_drops_its_future_once_and_outside_any_process() {
     // A hand-written future that keeps its state after returning: finishing
     // the process drops it (once), with no process active, and its memory

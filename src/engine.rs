@@ -177,17 +177,30 @@ unsafe fn free_task_memory<F>(inner: &Inner, p: *mut F) {
     }
 }
 
-/// Memory of finished process futures, by size class, for later spawns. The
-/// system allocator is slow next to a simulation step (on Windows a spawn and
-/// its free cost more than the rest of a short process's life).
+/// Memory for process futures: blocks carved in order from chunks, and kept
+/// by size class for later spawns when their futures finish. The system
+/// allocator is slow next to a simulation step (on Windows a spawn and its
+/// free cost more than the rest of a short process's life), so a block costs
+/// no allocator call, and a simulation's blocks are freed with a few chunks.
 struct TaskPool {
     classes: Vec<Vec<NonNull<u8>>>,
+    /// The unused end of the newest chunk.
+    next: *mut u8,
+    end: *mut u8,
+    chunks: Vec<(NonNull<u8>, Layout)>,
 }
 
 const POOL_STEP: usize = 16;
 const POOL_MAX: usize = 4096;
+/// The first chunk's size; each later one doubles, up to `CHUNK_MAX`.
+const CHUNK_MIN: usize = 4096;
+const CHUNK_MAX: usize = 256 * 1024;
 
 impl TaskPool {
+    fn new() -> Self {
+        TaskPool { classes: Vec::new(), next: std::ptr::null_mut(), end: std::ptr::null_mut(), chunks: Vec::new() }
+    }
+
     /// The class of a layout the pool serves, or None.
     #[inline(always)]
     fn class(layout: Layout) -> Option<usize> {
@@ -195,17 +208,34 @@ impl TaskPool {
             .then(|| layout.size().div_ceil(POOL_STEP))
     }
 
-    fn block_layout(class: usize) -> Layout {
-        Layout::from_size_align(class * POOL_STEP, POOL_STEP).unwrap()
-    }
-
     #[inline]
     fn take(&mut self, class: usize) -> NonNull<u8> {
         if let Some(b) = self.classes.get_mut(class).and_then(Vec::pop) {
             return b;
         }
-        let layout = Self::block_layout(class);
-        NonNull::new(unsafe { std::alloc::alloc(layout) }).unwrap_or_else(|| std::alloc::handle_alloc_error(layout))
+        let size = class * POOL_STEP;
+        if (self.end as usize) - (self.next as usize) < size {
+            self.new_chunk(size);
+        }
+        let b = self.next;
+        // SAFETY: the chunk has `size` bytes left at `next`.
+        self.next = unsafe { b.add(size) };
+        // SAFETY: inside a live allocation, so not null.
+        unsafe { NonNull::new_unchecked(b) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn new_chunk(&mut self, size: usize) {
+        let last = self.chunks.last().map_or(CHUNK_MIN / 2, |c| c.1.size());
+        let bytes = (last * 2).min(CHUNK_MAX).max(size);
+        let layout = Layout::from_size_align(bytes, POOL_STEP).unwrap();
+        // SAFETY: bytes > 0.
+        let p = NonNull::new(unsafe { std::alloc::alloc(layout) }).unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
+        self.chunks.push((p, layout));
+        self.next = p.as_ptr();
+        // SAFETY: one past the end of the chunk.
+        self.end = unsafe { p.as_ptr().add(bytes) };
     }
 
     #[inline]
@@ -219,10 +249,8 @@ impl TaskPool {
 
 impl Drop for TaskPool {
     fn drop(&mut self) {
-        for (class, blocks) in self.classes.iter().enumerate() {
-            for b in blocks {
-                unsafe { std::alloc::dealloc(b.as_ptr(), Self::block_layout(class)) };
-            }
+        for &(p, layout) in &self.chunks {
+            unsafe { std::alloc::dealloc(p.as_ptr(), layout) };
         }
     }
 }
@@ -455,10 +483,8 @@ impl Drop for State {
             if let Some(t) = p.task.take() {
                 let layout = Layout::for_value(unsafe { t.as_ref() });
                 match TaskPool::class(layout) {
-                    Some(class) => unsafe {
-                        std::ptr::drop_in_place(t.as_ptr());
-                        std::alloc::dealloc(t.as_ptr().cast(), TaskPool::block_layout(class));
-                    },
+                    // The block's memory goes with the pool's chunks, dropped after this.
+                    Some(_) => unsafe { std::ptr::drop_in_place(t.as_ptr()) },
                     None => drop(unsafe { Box::from_raw(t.as_ptr()) }),
                 }
             }
@@ -488,7 +514,7 @@ impl Inner {
                 free_pending: Vec::new(),
                 stamp: 0,
                 next_id: 0,
-                pool: TaskPool { classes: Vec::new() },
+                pool: TaskPool::new(),
                 batch: false,
                 settle: false,
                 settled_at: u64::MAX,

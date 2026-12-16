@@ -903,3 +903,28 @@ jobs         2.809  2.778   -1.1%  -0.8
 store        1.996  1.995   -0.0%  +0.3
 tank         2.034  2.017   -0.8%  -0.2
 ```
+
+### Task blocks are carved from chunks (kept)
+
+Measured first: per rep, clock made 1188 allocator calls (1000 of them
+for process futures) and handoff 768 (400), and 3-11% of their samples
+fell in ntdll and msvcrt (heap calls, `memmove` of growing vectors,
+committing and freeing pages). The task pool now carves blocks in order
+from chunks (4 KB doubling to 256 KB) and keeps finished blocks by class
+as before: no allocator call per future and a few frees per simulation.
+
+Variants, all against the clock change, 8-10 rounds:
+
+```text
+variant                         clock  handoff   bank   tank   store
+64-byte blocks (line-aligned)   +0.3%   -2.9%   -0.3%  +2.6%  +1.3%
+16-byte blocks                  -3.0%   -1.3%   -3.4%  +1.2%  +0.0%
+16-byte, skip to a line when a
+  block would span an extra one -3.9%   -1.5%   -2.8%  -1.4%  +0.5%
+```
+
+Head to head the three are within noise (|delta| <= 1.5%, |z| <= 2.0):
+the gain is the allocator calls, not alignment. Kept the plain 16-byte
+carving. New test: 3000 live futures of 16 to 4100 bytes, finishing and
+reusing blocks, each still sees its own data (carving 16 bytes short
+crashes it).
