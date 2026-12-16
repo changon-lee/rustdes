@@ -883,3 +883,23 @@ jobs         2.859  2.859   -0.0%  -0.5
 store        2.003  2.004   +0.0%  +0.4
 tank         2.046  2.050   +0.2%  +0.0
 ```
+
+### The clock moves only when the popped key does (kept)
+
+Every pop converted its key back to a time and stored both `now` and
+`now_key`, though most entries are at the current time. The run loop now
+compares the key and skips both when it is unchanged. `now` is always
+`time(now_key)` now, also at the start and after `run_until`: a clock set
+to -0.0 reads 0.0 at once instead of after the first entry (new test).
+
+```text
+workload    before  after   delta     z   (10 rounds)
+clock        4.339  4.252   -2.0%  -1.7
+handoff      5.630  5.611   -0.3%  -1.2
+conditions  10.067  9.869   -2.0%  -2.3
+interrupts   5.872  5.792   -1.4%  -0.8
+bank         2.935  2.921   -0.5%  -0.5
+jobs         2.809  2.778   -1.1%  -0.8
+store        1.996  1.995   -0.0%  +0.3
+tank         2.034  2.017   -0.8%  -0.2
+```

@@ -356,6 +356,19 @@ fn waiters_resume_in_the_order_they_started_waiting() {
 }
 
 #[test]
+fn a_clock_set_to_negative_zero_reads_positive_zero() {
+    // Every time is read back from its queue key, which maps -0.0 like 0.0.
+    let sim = Sim::starting_at(-0.0);
+    assert!(sim.now().is_sign_positive());
+    sim.timeout(0.0);
+    sim.run();
+    assert!(sim.now().is_sign_positive());
+    let sim = Sim::starting_at(-1.0);
+    sim.run_until(-0.0);
+    assert!(sim.now().is_sign_positive());
+}
+
+#[test]
 fn active_process_is_the_running_one() {
     let sim = Sim::new();
     let seen = Log::new();

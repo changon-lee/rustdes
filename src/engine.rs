@@ -471,7 +471,9 @@ impl Inner {
         assert!(!start.is_nan(), "dse: the start time must not be nan");
         Inner {
             st: UnsafeCell::new(State {
-                now: start,
+                // `time(key(t))`: -0.0 becomes 0.0, as every later time is
+                // read back from its key.
+                now: queue::time(queue::key(start)),
                 now_key: queue::key(start),
                 queue: Queue::new(queue::key(start)),
                 procs: Vec::new(),
@@ -525,8 +527,12 @@ impl Inner {
     pub(crate) fn step_before(&self, limit: u64) -> bool {
         let st = self.st();
         let Some(e) = st.queue.pop_before(limit) else { return false };
-        st.now = queue::time(e.key);
-        st.now_key = e.key;
+        // Most entries are at the current time: the clock moves only when
+        // the key does (`now` is always `time(now_key)`).
+        if e.key != st.now_key {
+            st.now = queue::time(e.key);
+            st.now_key = e.key;
+        }
         let idx = e.target & IDX_MASK;
         // The next entry's memory is often out of L1 (every process ran since
         // it was last touched); start loading it while this one runs.
@@ -616,8 +622,8 @@ impl Inner {
     /// Set the clock (outside the run loop).
     pub(crate) fn set_now(&self, time: f64) {
         let st = self.st();
-        st.now = time;
         st.now_key = queue::key(time);
+        st.now = queue::time(st.now_key);
     }
 
     /// Poll process `pid` once. Only the run loop resumes, never a process, so
