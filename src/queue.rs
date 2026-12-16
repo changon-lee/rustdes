@@ -52,6 +52,22 @@ struct Now {
     token: u32,
 }
 
+/// Append entries to bucket 0 without their keys, in one pass with no
+/// capacity check per entry.
+#[inline(always)]
+fn move_to_now(v: &mut Vec<Now>, es: &[Entry]) {
+    v.reserve(es.len());
+    let n = v.len();
+    // SAFETY: capacity >= n + es.len(), and the loop writes slots n.. once each.
+    unsafe {
+        let p = v.as_mut_ptr().add(n) as *mut u64;
+        for (k, e) in es.iter().enumerate() {
+            p.add(k).write((e.token as u64) << 32 | e.target as u64);
+        }
+        v.set_len(n + es.len());
+    }
+}
+
 /// `put` for bucket 0.
 #[inline(always)]
 fn put_now(v: &mut Vec<Now>, target: u32, token: u32) {
@@ -565,10 +581,7 @@ impl Adaptive {
             let n = rest.iter().position(|e| e.key != first.key).unwrap_or(rest.len());
             let x = first.key ^ min;
             if x == 0 {
-                self.b0.reserve(n);
-                for e in &rest[..n] {
-                    put_now(&mut self.b0, e.target, e.token);
-                }
+                move_to_now(&mut self.b0, &rest[..n]);
             } else {
                 let j = (63 - x.leading_zeros()) as usize & 63;
                 self.buckets[j].extend_from_slice(&rest[..n]);

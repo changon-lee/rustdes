@@ -966,3 +966,22 @@ jobs         2.820  2.775   -1.6%  -1.4
 store        1.985  1.952   -1.7%  -0.5
 tank         2.011  2.023   +0.6%  +0.2
 ```
+
+### Refill writes bucket 0 in one pass (kept)
+
+Since bucket 0 stores no keys, a radix refill converted each run of equal
+keys entry by entry, with a capacity check per entry; `refill` rose from
+1.2% to 3.5% of handoff's samples. It now reserves once and writes the
+8-byte words in one unchecked loop.
+
+```text
+workload    before  after   delta     z   (10 rounds)
+clock        3.965  3.967   +0.0%  +0.0
+handoff      5.392  5.350   -0.8%  -0.9
+conditions   9.568  9.374   -2.0%  -2.3
+interrupts   5.597  5.588   -0.1%  -0.2
+bank         2.916  2.918   +0.1%  +0.5
+jobs         2.781  2.785   +0.1%  -0.2
+store        1.983  1.993   +0.5%  +1.9
+tank         2.040  2.049   +0.5%  +0.5
+```
