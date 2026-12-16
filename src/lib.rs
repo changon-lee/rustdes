@@ -21,7 +21,6 @@ pub mod store;
 
 use std::fmt;
 use std::marker::PhantomData;
-use std::ptr::NonNull;
 use std::rc::Rc;
 
 pub use condition::{AllOf, AnyOf, EventSet};
@@ -31,7 +30,7 @@ pub use event::{Event, Process, Sleep, Wait, Waitable};
 pub use resource::{PreemptiveResource, PriorityResource, Request, Resource};
 pub use store::{FilterStore, PriorityStore, Store};
 
-use engine::{EvState, Inner, Task};
+use engine::{EvState, Inner};
 
 /// A simulation: its clock, its event queue and its processes.
 ///
@@ -155,8 +154,7 @@ impl Sim {
         T: 'static,
         F: Future<Output = Result<T, Error>> + 'static,
     {
-        let task: Box<dyn Task> = Box::new(future);
-        let (ev, id) = self.inner.spawn(NonNull::from(Box::leak(task)));
+        let (ev, id) = self.inner.spawn(future);
         Process { inner: self.inner.clone(), ev, id, _t: PhantomData }
     }
 

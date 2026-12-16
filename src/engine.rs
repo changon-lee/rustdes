@@ -6,6 +6,7 @@
 //! `st()` is never used after a call that can run user code (a poll or a drop of
 //! a user value); such calls re-borrow afterwards.
 
+use std::alloc::Layout;
 use std::cell::UnsafeCell;
 use std::num::NonZeroU64;
 use std::pin::Pin;
@@ -105,6 +106,69 @@ impl<T: 'static, F: Future<Output = Result<T, Error>>> Task for F {
     }
 }
 
+/// Memory of finished process futures, by size class, for later spawns. The
+/// system allocator is slow next to a simulation step (on Windows a spawn and
+/// its free cost more than the rest of a short process's life).
+struct TaskPool {
+    classes: Vec<Vec<NonNull<u8>>>,
+}
+
+const POOL_STEP: usize = 16;
+const POOL_MAX: usize = 4096;
+
+impl TaskPool {
+    /// The class of a layout the pool serves, or None.
+    #[inline(always)]
+    fn class(layout: Layout) -> Option<usize> {
+        (layout.size() != 0 && layout.size() <= POOL_MAX && layout.align() <= POOL_STEP)
+            .then(|| layout.size().div_ceil(POOL_STEP))
+    }
+
+    fn block_layout(class: usize) -> Layout {
+        Layout::from_size_align(class * POOL_STEP, POOL_STEP).unwrap()
+    }
+
+    #[inline]
+    fn take(&mut self, class: usize) -> NonNull<u8> {
+        if let Some(b) = self.classes.get_mut(class).and_then(Vec::pop) {
+            return b;
+        }
+        let layout = Self::block_layout(class);
+        NonNull::new(unsafe { std::alloc::alloc(layout) }).unwrap_or_else(|| std::alloc::handle_alloc_error(layout))
+    }
+
+    #[inline]
+    fn give(&mut self, class: usize, block: NonNull<u8>) {
+        if self.classes.len() <= class {
+            self.classes.resize_with(class + 1, Vec::new);
+        }
+        self.classes[class].push(block);
+    }
+}
+
+impl Drop for TaskPool {
+    fn drop(&mut self) {
+        for (class, blocks) in self.classes.iter().enumerate() {
+            for b in blocks {
+                unsafe { std::alloc::dealloc(b.as_ptr(), Self::block_layout(class)) };
+            }
+        }
+    }
+}
+
+/// Drop a task and return its memory: to the pool if it came from there.
+/// Runs user destructors, so the caller must hold no `&mut State`.
+unsafe fn free_task(inner: &Inner, t: NonNull<dyn Task>) {
+    let layout = Layout::for_value(unsafe { t.as_ref() });
+    match TaskPool::class(layout) {
+        Some(class) => {
+            unsafe { std::ptr::drop_in_place(t.as_ptr()) };
+            inner.st().pool.give(class, t.cast());
+        }
+        None => drop(unsafe { Box::from_raw(t.as_ptr()) }),
+    }
+}
+
 struct ProcSlot {
     /// A leaked `Box<dyn Task>`; `None` when the slot is free.
     task: Option<NonNull<dyn Task>>,
@@ -134,6 +198,7 @@ pub(crate) struct State {
     free_pending: Vec<u32>,
     stamp: u64,
     next_id: u64,
+    pool: TaskPool,
 }
 
 pub struct Inner {
@@ -145,7 +210,14 @@ impl Drop for State {
         // No handle is left (they hold the Rc), so no task can reach the engine.
         for p in &mut self.procs {
             if let Some(t) = p.task.take() {
-                drop(unsafe { Box::from_raw(t.as_ptr()) });
+                let layout = Layout::for_value(unsafe { t.as_ref() });
+                match TaskPool::class(layout) {
+                    Some(class) => unsafe {
+                        std::ptr::drop_in_place(t.as_ptr());
+                        std::alloc::dealloc(t.as_ptr().cast(), TaskPool::block_layout(class));
+                    },
+                    None => drop(unsafe { Box::from_raw(t.as_ptr()) }),
+                }
             }
         }
     }
@@ -168,6 +240,7 @@ impl Inner {
                 free_pending: Vec::new(),
                 stamp: 0,
                 next_id: 0,
+                pool: TaskPool { classes: Vec::new() },
             }),
         }
     }
@@ -251,7 +324,7 @@ impl Inner {
         p.waiting_on = NONE;
         p.token = p.token.wrapping_add(1);
         st.free_procs.push(pid);
-        drop(unsafe { Box::from_raw(task.as_ptr()) });
+        unsafe { free_task(self, task) };
     }
 
     /// Process a triggered event: wake its waiters in the order they came.
@@ -515,7 +588,15 @@ impl Inner {
     // --- processes ------------------------------------------------------------
 
     /// Start a process; it first runs at the current time, through the queue.
-    pub(crate) fn spawn(&self, task: NonNull<dyn Task>) -> (u32, ProcessId) {
+    pub(crate) fn spawn<F: Task + 'static>(&self, future: F) -> (u32, ProcessId) {
+        let task: NonNull<dyn Task> = match TaskPool::class(Layout::new::<F>()) {
+            Some(class) => {
+                let block = self.st().pool.take(class).cast::<F>();
+                unsafe { block.write(future) };
+                block
+            }
+            None => NonNull::from(Box::leak(Box::new(future))),
+        };
         let ev = self.alloc_event(EvKind::Process, 2);
         let st = self.st();
         st.next_id += 1;
@@ -549,6 +630,14 @@ impl Inner {
         let st = self.st();
         let snap = st.stamp;
         let s = &mut st.events[ev as usize];
+        if s.refs == 1 && r.is_ok() && !std::mem::needs_drop::<T>() {
+            // No handle is left, so no waiter or condition can come: processing
+            // the event would change nothing anyone can see. Free it now.
+            debug_assert!(s.first == NO_WAITER && s.rest.is_empty());
+            s.refs = 0;
+            self.free_event(ev);
+            return;
+        }
         s.ok = r.is_ok();
         match r {
             Ok(v) => s.value.put(v),
@@ -649,7 +738,7 @@ impl Inner {
             s.snap = snap;
             let now = st.now;
             Self::push(st, now, FIRE, ev, 0);
-            drop(unsafe { Box::from_raw(task.as_ptr()) });
+            unsafe { free_task(self, task) };
             return;
         }
         st.interrupt = Some(intr);
@@ -702,7 +791,7 @@ impl Inner {
                 return;
             }
             for (t, ev) in tasks {
-                drop(unsafe { Box::from_raw(t.as_ptr()) });
+                unsafe { free_task(self, t) };
                 self.release(ev);
             }
             for ev in fired {
