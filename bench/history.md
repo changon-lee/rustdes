@@ -48,3 +48,74 @@ tank        dse-rs timeout         5.35      5.23      5.48     44.8x
             10 + 10 pumps x 2000 amounts; every sample returned (now, count, checksum) = (2215.181048479654, 19990, 21372559.95436126)
 
 ```
+
+## Final
+
+After the changes below, with the 300 ms warm-up described in the README.
+
+```text
+workload    side              median ms    min ms    max ms  vs SimPy
+---------------------------------------------------------------------
+clock       simpy                604.93    585.57    714.11      1.0x
+clock       dse-rs wait            6.22      5.89      9.53     97.3x
+clock       dse-rs timeout        13.00     12.70     16.46     46.5x
+            1000 processes x 300 waits; every sample returned (now, count, checksum) = (480.0000000000025, 1000, 389910.0)
+
+handoff     simpy                564.94    558.32    611.95      1.0x
+handoff     dse-rs wait            8.33      8.19      8.68     67.8x
+handoff     dse-rs timeout        11.11     10.74     11.31     50.8x
+            200 pairs x 750 events; every sample returned (now, count, checksum) = (750, 200, 56175000)
+
+conditions  simpy               1284.65   1261.26   1379.86      1.0x
+conditions  dse-rs wait           18.27     17.78     18.64     70.3x
+conditions  dse-rs timeout        21.61     21.13     22.04     59.4x
+            500 pairs x 200 any_of races; every sample returned (now, count, checksum) = (190.45, 50000, 50000)
+
+interrupts  simpy                875.31    867.19    950.64      1.0x
+interrupts  dse-rs wait            7.73      7.46      7.92    113.2x
+interrupts  dse-rs timeout        14.85     14.66     15.42     58.9x
+            500 pairs x 200 interrupts; every sample returned (now, count, checksum) = (299, 500, 100000)
+
+bank        simpy                343.60    337.78    355.37      1.0x
+bank        dse-rs wait            4.07      3.84      4.40     84.3x
+bank        dse-rs timeout         4.75      4.62      7.13     72.4x
+            10 branches x 2000 customers, 3 tellers; every sample returned (now, count, checksum) = (2057.404100851858, 20000, 149339.8871535348)
+
+jobs        simpy                452.73    449.87    467.12      1.0x
+jobs        dse-rs wait            3.95      3.84      4.04    114.7x
+jobs        dse-rs timeout         4.78      4.56      4.99     94.8x
+            20000 jobs, 3 priorities, 2 preemptive slots; every sample returned (now, count, checksum) = (20098.42711330416, 2459, 200786151.20259252)
+
+store       simpy                233.67    227.37    238.51      1.0x
+store       dse-rs wait            3.33      3.24      3.39     70.1x
+store       dse-rs timeout         3.97      3.93      4.12     58.9x
+            10 producers x 2000 items, 10 consumers, capacity 5; every sample returned (now, count, checksum) = (2152.2642709308266, 20000, 20926318.34258954)
+
+tank        simpy                239.20    236.26    308.36      1.0x
+tank        dse-rs wait            3.44      3.36      3.55     69.5x
+tank        dse-rs timeout         4.38      4.06      6.40     54.7x
+            10 + 10 pumps x 2000 amounts; every sample returned (now, count, checksum) = (2215.181048479654, 19990, 21372559.95436126)
+```
+
+## What was tried
+
+Median ms, wait style, from `bench/quick.py` (Rust only, in-process, after
+warm-up), so the absolute numbers sit a little below compare.py's. A dash means
+the workload was not rerun for that change.
+
+```text
+attempt                                     clock  handoff  conditions  interrupts  bank   jobs   store  tank   verdict
+baseline radix                              9.416  11.441   25.745      9.693       6.077  5.959  4.383  4.522  -
+radix bucket mins + Vec bucket 0            9.107  11.697   25.716      9.562       6.057  5.741  4.372  4.382  keep (probe 14.5->13.2 ns)
+inline wait path + run loop                 6.317  8.979    23.660      7.953       5.639  5.552  3.643  3.992  keep
+fire keeps waiter Vec capacity              -      8.882    20.077      -           -      -      -      -      keep (allocs 51721->3474)
+pool future memory (alone)                  -      -        -           -           4.290  4.159  -      -      keep
++ skip unobservable process completion      6.052  8.823    19.514      7.724       4.020  4.017  3.604  3.843  keep
+inline event lifecycle fast paths           6.133  8.479    18.724      7.735       3.962  3.961  3.430  3.618  keep
+radix refill in place                       -      -        -           -           -      -      -      -      drop: probe 13.5 vs 13.2 ns, no gain
+sorted run (<=64) before radix              6.590  8.630    19.308      8.083       4.658  3.766  3.795  4.014  drop: radix same session 6.592 8.363 18.758 7.978 4.026 4.034 3.391 3.617
+lto = "fat"                                 6.278  8.170    18.394      7.829       3.957  3.900  3.404  3.414  drop: mostly noise; user builds would not inherit it
+generic EventSet::each                      -      -        18.403      -           -      -      -      -      keep (near noise, simpler)
+serve put/get at once                       -      -        -           -           -      -      3.380  3.508  keep
+event slot +64 bytes (probe only)           -      8.532    20.571      -           4.108  -      3.473  3.663  conditions +10%, others +1-3%
+```

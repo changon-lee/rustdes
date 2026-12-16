@@ -32,6 +32,11 @@ pub use store::{FilterStore, PriorityStore, Store};
 
 use engine::{EvState, Inner};
 
+/// The README's examples, run by `cargo test` as doctests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeExamples;
+
 /// A simulation: its clock, its event queue and its processes.
 ///
 /// `Sim::new()` returns the owning handle. Clones are cheap handles to the same
