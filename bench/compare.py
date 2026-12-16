@@ -307,7 +307,9 @@ def time_simpy(model):
 
 
 def time_rust(exe, table_path, name):
-    out = subprocess.run([exe, "--tables", table_path, "--only", name, "--reps", "1", "--warmup", "1"],
+    # Warm up for at least 300 ms in the fresh process: its first runs would
+    # otherwise see a CPU clock still ramping up, which SimPy's long runs do not.
+    out = subprocess.run([exe, "--tables", table_path, "--only", name, "--reps", "1", "--warmup", "1", "--warmup-ms", "300"],
                          cwd=ROOT, check=True, capture_output=True, text=True).stdout
     runs = {}
     for line in out.splitlines():

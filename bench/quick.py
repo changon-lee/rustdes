@@ -48,7 +48,8 @@ def run(exe, reps, warmup, only, style, rounds):
     samples, results, allocs = {}, {}, {}
     table_path = tables.write()
     for _ in range(rounds):
-        cmd = [exe, "--tables", table_path, "--reps", str(reps), "--warmup", str(warmup), "--style", style]
+        cmd = [exe, "--tables", table_path, "--reps", str(reps), "--warmup", str(warmup), "--warmup-ms", "300",
+               "--style", style]
         if only:
             cmd += ["--only", only]
         for line in subprocess.run(cmd, cwd=ROOT, check=True, capture_output=True, text=True).stdout.splitlines():

@@ -1,6 +1,7 @@
 //! The eight workloads of bench/compare.py, on dse-rs, timed in-process.
 //!
-//!     bench --tables bench/data/tables.txt [--only clock,bank] [--reps 7] [--warmup 1] [--style wait|timeout|both]
+//!     bench --tables bench/data/tables.txt [--only clock,bank] [--reps 7] [--warmup 1]
+//!           [--warmup-ms 0] [--style wait|timeout|both] [--profile FILE]
 //!
 //! Prints one JSON object per workload and style:
 //!     {"workload": "clock", "style": "wait", "samples_ms": [...], "result": [now, count, checksum]}
@@ -462,6 +463,7 @@ fn main() {
     let tables = load(&arg(&args, "--tables").unwrap_or_else(|| "bench/data/tables.txt".into()));
     let reps: usize = arg(&args, "--reps").map_or(7, |v| v.parse().unwrap());
     let warmup: usize = arg(&args, "--warmup").map_or(1, |v| v.parse().unwrap());
+    let warmup_ms: f64 = arg(&args, "--warmup-ms").map_or(0.0, |v| v.parse().unwrap());
     let only = arg(&args, "--only");
     let style = arg(&args, "--style").unwrap_or_else(|| "both".into());
     #[cfg(windows)]
@@ -478,8 +480,14 @@ fn main() {
             _ => vec![("wait", wait_side), ("timeout", timeout_side)],
         };
         for (side, run) in sides {
-            for _ in 0..warmup {
+            // Warm up for `warmup` runs and at least `warmup_ms`: a fresh process
+            // runs its first milliseconds at a lower CPU clock (Windows ramps it
+            // up under sustained load), and SimPy's long runs do not see that.
+            let warm_start = Instant::now();
+            let mut warm_runs = 0;
+            while warm_runs < warmup || warm_start.elapsed().as_secs_f64() * 1e3 < warmup_ms {
                 black_box(run(tables));
+                warm_runs += 1;
             }
             let mut samples = Vec::new();
             let mut result = None;
