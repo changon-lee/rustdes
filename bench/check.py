@@ -18,7 +18,7 @@ sys.path.insert(0, HERE)
 import compare  # noqa: E402
 import tables  # noqa: E402
 
-EXPECTED = os.path.join(HERE, "data", "expected.json")
+EXPECTED = os.path.join(HERE, "expected.json")
 
 
 def record(compare_output):
