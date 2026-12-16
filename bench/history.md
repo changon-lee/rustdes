@@ -659,3 +659,24 @@ conditions  12.128 12.030   -0.8%  -1.1
 interrupts   6.774  6.845   +1.0%  +0.2
 tank         2.236  2.114   -5.4%  -2.2   (placement, back)
 ```
+
+### No running length in the default queue (kept)
+
+`Adaptive` kept `len` up to date on every push and pop (four read-modify-
+writes of one word per handoff round), only to decide at a refill whether
+radix mode has shrunk below 16 entries and should go back to the sorted
+run. That decision now counts the buckets' lengths (one per set mask bit)
+at the refill, and `len()` counts on demand. Micro: event_ping 39.5 to
+38.3 ns per round, now_ping 11.8 to 10.9 ns per wait (min of three).
+
+```text
+workload    before  after   delta     z
+clock        5.059  4.777   -5.6%  -3.0
+handoff      6.366  6.043   -5.1%  -3.6
+conditions  11.921 11.652   -2.3%  -1.6
+interrupts   6.694  6.432   -3.9%  -1.7
+bank         3.025  3.037   +0.4%  +0.8
+jobs         2.899  2.931   +1.1%  +1.1
+store        2.015  1.995   -1.0%  -1.7
+tank         2.063  2.044   -0.9%  -1.2
+```

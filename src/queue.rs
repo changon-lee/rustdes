@@ -250,7 +250,6 @@ pub(crate) struct Adaptive {
     buckets: [Vec<Entry>; 64],
     mins: [u64; 64],
     mask: u64,
-    len: usize,
     /// The key and bucket of the latest push to a bucket (radix mode), so a
     /// run of pushes at one future time skips the bucket choice. `u64::MAX`
     /// (no time maps to it) when unset; a refill unsets it.
@@ -274,15 +273,25 @@ impl Adaptive {
             buckets: std::array::from_fn(|_| Vec::new()),
             mins: [u64::MAX; 64],
             mask: 0,
-            len: 0,
             hot_key: u64::MAX,
             hot_i: 0,
             restarts: 0,
         }
     }
 
+    /// The number of queued entries, counted (nothing keeps a running count).
     pub fn len(&self) -> usize {
-        self.len
+        self.b0.len() - self.head + self.run.len() + self.buckets.iter().map(Vec::len).sum::<usize>()
+    }
+
+    /// The entries in buckets, for the switch back to the run.
+    fn bucket_len(&self) -> usize {
+        let (mut m, mut n) = (self.mask, 0);
+        while m != 0 {
+            n += self.buckets[m.trailing_zeros() as usize].len();
+            m &= m - 1;
+        }
+        n
     }
 
     #[inline(always)]
@@ -306,7 +315,6 @@ impl Adaptive {
     #[inline(always)]
     pub fn push(&mut self, e: Entry) {
         debug_assert!(e.key >= self.last);
-        self.len += 1;
         if self.radix {
             self.file(e);
         } else if e.key == self.last {
@@ -323,7 +331,6 @@ impl Adaptive {
     #[inline(always)]
     pub fn push_now(&mut self, e: Entry) {
         if e.key == self.last {
-            self.len += 1;
             put(&mut self.b0, e);
         } else {
             self.push_later(e);
@@ -395,7 +402,6 @@ impl Adaptive {
     pub fn pop_before(&mut self, limit: u64) -> Option<Entry> {
         if self.head == self.b0.len() {
             if let Some(e) = self.pop_run_alone(limit) {
-                self.len -= 1;
                 return Some(e);
             }
             if !self.refill(limit) {
@@ -404,7 +410,6 @@ impl Adaptive {
         } else if self.last >= limit {
             return None;
         }
-        self.len -= 1;
         // SAFETY: head < b0.len(), checked above or established by refill.
         let e = unsafe { *self.b0.get_unchecked(self.head) };
         self.head += 1;
@@ -457,7 +462,6 @@ impl Adaptive {
     /// Put an entry at the current key in front of every queued one.
     pub fn push_front_now(&mut self, e: Entry) {
         debug_assert_eq!(e.key, self.last);
-        self.len += 1;
         self.restarts += 1;
         if self.head > 0 {
             self.head -= 1;
@@ -472,7 +476,6 @@ impl Adaptive {
     pub fn take_next_if(&mut self, target: u32) -> bool {
         if self.head < self.b0.len() && self.b0[self.head].target == target {
             self.head += 1;
-            self.len -= 1;
             true
         } else {
             false
@@ -486,7 +489,7 @@ impl Adaptive {
         self.head = 0;
         self.restarts += 1;
         self.hot_key = u64::MAX;
-        if self.radix && self.len < SMALL_BACK {
+        if self.radix && self.bucket_len() < SMALL_BACK {
             self.to_run();
         }
         if !self.radix {
@@ -547,7 +550,6 @@ impl Adaptive {
         self.restarts += 1;
         self.mins = [u64::MAX; 64];
         self.mask = 0;
-        self.len = 0;
         self.radix = false;
         self.hot_key = u64::MAX;
         all
