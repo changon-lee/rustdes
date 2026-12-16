@@ -30,7 +30,7 @@ pub use event::{Event, Process, Sleep, Wait, Waitable};
 pub use resource::{PreemptiveResource, PriorityResource, Request, Resource};
 pub use store::{FilterStore, PriorityStore, Store};
 
-use engine::{Eng, EvState, Inner};
+use engine::{Eng, Inner};
 
 /// The README's examples, run by `cargo test` as doctests.
 #[cfg(doctest)]
@@ -153,9 +153,7 @@ impl Sim {
         assert!(std::ptr::eq(event.engine(), &*self.inner), "dse: the event belongs to another simulation");
         // run_until_event is the event's waiter: its failure is returned, not a panic.
         self.inner.st().ev(event.slot()).defused = true;
-        while self.inner.state(event.slot()) != EvState::Processed {
-            assert!(self.inner.step_batch(), "dse: the queue ran empty before the event was processed");
-        }
+        assert!(self.inner.run_until_processed(event.slot()), "dse: the queue ran empty before the event was processed");
         self.inner.outcome(event.slot()).map(|()| event.output())
     }
 

@@ -794,3 +794,57 @@ tank         2.063  2.047   -0.8%  -0.4
 
 A hint for what follows: cold code inlined into a poll costs even when it
 never runs.
+
+### Rejected: outlining more cold paths of push and wait_on
+
+After the error clone, outlining looked worth trying elsewhere. Against
+the error-clone build, 8 rounds:
+
+```text
+variant                                         handoff  store   jobs   tank
+push_slow (new bucket, sorted insert) + wait_on_triggered   -0.1%  +4.8%  +3.3%  +3.1%
+push_slow only                                  +2.4%    +4.5%  +1.6%  +2.1%
+radix new-bucket filing only                    +0.8%    +0.7%  +0.0%  -0.3%
+```
+
+The sorted insert and the in-place path of `wait_on` are hot for store,
+jobs and tank, and the rest gained nothing. Also measured and dropped:
+the slot base from a static with the engine pointer kept (handoff +1.0%:
+so slot pointers in handles, the real version of that hack, would not
+pay); the engine pointer from a thread-local (5x slower: TLS is a call on
+this target).
+
+### Polls and the run loop use the System V calling convention (kept)
+
+On Windows x64 only rax, rcx, rdx and r8-r11 are scratch registers;
+rbx, rbp, rdi, rsi, r12-r15 and xmm6-xmm15 must be saved by any function
+that uses them. A process's poll inlines the user's future and the engine
+paths it calls, so it saved seven or eight registers (and xmm6) on every
+resume. `Task::poll_task` is now `extern "sysv64-unwind"` on x86-64
+(the default ABI elsewhere): rdi, rsi and xmm6-xmm15 become scratch, and
+handoff's polls push five and six registers instead of seven and eight.
+A Windows-convention function that calls a System V one must save all of
+those itself, so every function between the public API and a poll is
+System V too (`run_before`, `step_one`, `fire_rest`,
+`deliver_interrupt`), and `run_until_event`'s loop moved into the engine
+(`run_until_processed`): the save happens once per `run`, `step` or
+`run_until_event` call. Before that, `deliver_interrupt` saved ten xmm
+registers per interrupt and interrupts lost 5.6%.
+
+The plain `sysv64` ABI is nounwind: a panic in a process (or the
+unhandled-failure panic) aborted instead of leaving `run`. The `-unwind`
+variant costs nothing measurable (sysv64 vs sysv64-unwind, 10 rounds: all
+within 1.6%, |z| <= 1.8). New test: a panic in a process propagates out
+of `run`, `step` and `run_until_event`.
+
+```text
+workload    before  after   delta     z
+clock        4.373  4.271   -2.3%  -1.3
+handoff      5.802  5.792   -0.2%  -0.4
+conditions  10.278 10.161   -1.1%  -1.4
+interrupts   5.983  5.952   -0.5%  -1.0
+bank         2.982  2.921   -2.0%  -1.7
+jobs         2.859  2.852   -0.3%  -0.5
+store        2.001  1.999   -0.1%  -0.7
+tank         2.076  2.048   -1.4%  -1.4
+```

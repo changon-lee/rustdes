@@ -171,6 +171,26 @@ fn a_failed_event_nothing_waits_for_makes_run_panic() {
 }
 
 #[test]
+fn a_panic_in_a_process_propagates_out_of_run_step_and_run_until_event() {
+    fn panicking() -> Sim {
+        let sim = Sim::new();
+        let s = sim.clone();
+        sim.process::<(), _>(async move {
+            s.wait(1.0).await?;
+            panic!("user code broke");
+        });
+        sim
+    }
+    assert!(panic_message(|| panicking().run()).contains("user code broke"));
+    let sim = panicking();
+    assert!(sim.step());
+    assert!(panic_message(|| while sim.step() {}).contains("user code broke"));
+    let sim = panicking();
+    let never = sim.event::<()>();
+    assert!(panic_message(|| drop(sim.run_until_event(&never))).contains("user code broke"));
+}
+
+#[test]
 fn a_defused_failed_event_does_not_panic() {
     let sim = Sim::new();
     let ev = sim.event::<()>();

@@ -117,32 +117,54 @@ fn prefetch_task(t: NonNull<dyn Task>) {
     prefetch(p.wrapping_add(size.saturating_sub(1)));
 }
 
+/// Define a function with the System V calling convention on x86-64 (the
+/// default elsewhere). For a process's poll and every function that calls
+/// one: on Windows, System V leaves rdi, rsi and xmm6-xmm15 to the caller,
+/// so the user's future, inlined into its poll, has nine scratch registers
+/// instead of seven and saves fewer on every resume. A function with the
+/// Windows convention that calls a poll must save all of those itself, so
+/// the functions between the public API and a poll are System V as well,
+/// and the save happens once per `run`, `step` or `run_until_event` call.
+macro_rules! sysv {
+    ($(#[$m:meta])* $vis:vis fn $name:ident $($rest:tt)*) => {
+        #[cfg(target_arch = "x86_64")]
+        $(#[$m])* $vis extern "sysv64-unwind" fn $name $($rest)*
+        #[cfg(not(target_arch = "x86_64"))]
+        $(#[$m])* $vis fn $name $($rest)*
+    };
+}
+
 /// A spawned process: the user's future plus how to report its result.
 pub(crate) trait Task {
-    fn poll_task(self: Pin<&mut Self>, inner: &Inner, ev: u32) -> Poll<()>;
+    sysv! {
+        /// Poll once; true when the process finished.
+        fn poll_task(self: Pin<&mut Self>, inner: &Inner, ev: u32) -> bool;
+    }
 }
 
 impl<T: 'static, F: Future<Output = Result<T, Error>>> Task for F {
-    /// Poll once. When the future returns, its process is retired and the
-    /// future dropped and its memory given back here, where its type (so its
-    /// size class, and the drop of a finished async block: nothing) is known.
-    #[inline]
-    fn poll_task(mut self: Pin<&mut Self>, inner: &Inner, ev: u32) -> Poll<()> {
-        let mut cx = Context::from_waker(Waker::noop());
-        match self.as_mut().poll(&mut cx) {
-            Poll::Ready(r) => {
-                inner.finish(ev, r);
-                inner.retire_current();
-                // SAFETY: the slot no longer holds the task (retire_current),
-                // nothing else points to it, and it is not touched after this.
-                unsafe {
-                    let p = Pin::get_unchecked_mut(self) as *mut F;
-                    std::ptr::drop_in_place(p);
-                    free_task_memory::<F>(inner, p);
+    sysv! {
+        /// Poll once. When the future returns, its process is retired and the
+        /// future dropped and its memory given back here, where its type (so its
+        /// size class, and the drop of a finished async block: nothing) is known.
+        #[inline]
+        fn poll_task(mut self: Pin<&mut Self>, inner: &Inner, ev: u32) -> bool {
+            let mut cx = Context::from_waker(Waker::noop());
+            match self.as_mut().poll(&mut cx) {
+                Poll::Ready(r) => {
+                    inner.finish(ev, r);
+                    inner.retire_current();
+                    // SAFETY: the slot no longer holds the task (retire_current),
+                    // nothing else points to it, and it is not touched after this.
+                    unsafe {
+                        let p = Pin::get_unchecked_mut(self) as *mut F;
+                        std::ptr::drop_in_place(p);
+                        free_task_memory::<F>(inner, p);
+                    }
+                    true
                 }
-                Poll::Ready(())
+                Poll::Pending => false,
             }
-            Poll::Pending => Poll::Pending,
         }
     }
 }
@@ -530,34 +552,46 @@ impl Inner {
         true
     }
 
-    /// Process every entry due before `limit`.
-    #[inline(never)]
-    pub(crate) fn run_before(&self, limit: u64) {
-        let st = self.st();
-        st.batch = true;
-        st.settle = true;
-        while self.step_before(limit) {}
-        let st = self.st();
-        st.batch = false;
-        st.settle = false;
-        // Every entry before `limit` is done, so an operation settled at once
-        // (at a time before `limit`) counts as processed from here on.
-        st.queue.bump();
+    sysv! {
+        /// Process every entry due before `limit`.
+        #[inline(never)]
+        pub(crate) fn run_before(&self, limit: u64) {
+            let st = self.st();
+            st.batch = true;
+            st.settle = true;
+            while self.step_before(limit) {}
+            let st = self.st();
+            st.batch = false;
+            st.settle = false;
+            // Every entry before `limit` is done, so an operation settled at once
+            // (at a time before `limit`) counts as processed from here on.
+            st.queue.bump();
+        }
     }
 
-    /// Process one entry, as `step` does: one entry per call, nothing in place.
-    pub(crate) fn step_one(&self) -> bool {
-        self.st().batch = false;
-        self.step_before(u64::MAX)
+    sysv! {
+        /// Process one entry, as `step` does: one entry per call, nothing in place.
+        #[inline(never)]
+        pub(crate) fn step_one(&self) -> bool {
+            self.st().batch = false;
+            self.step_before(u64::MAX)
+        }
     }
 
-    /// Process one entry within a run (`run_until_event`): entries may be
-    /// processed in place, since the caller looks only between steps.
-    pub(crate) fn step_batch(&self) -> bool {
-        self.st().batch = true;
-        let more = self.step_before(u64::MAX);
-        self.st().batch = false;
-        more
+    sysv! {
+        /// Process entries until event `ev` is processed (`run_until_event`);
+        /// false if the queue ran empty first. Entries may be processed in
+        /// place, since the caller looks only between steps.
+        #[inline(never)]
+        pub(crate) fn run_until_processed(&self, ev: u32) -> bool {
+            self.st().batch = true;
+            let mut more = true;
+            while more && self.state(ev) != EvState::Processed {
+                more = self.step_before(u64::MAX);
+            }
+            self.st().batch = false;
+            more || self.state(ev) == EvState::Processed
+        }
     }
 
     pub(crate) fn peek(&self) -> f64 {
@@ -637,26 +671,28 @@ impl Inner {
         self.release(ev);
     }
 
-    /// The overflow waiters, and the check for an unhandled failure.
-    #[inline(never)]
-    fn fire_rest(&self, ev: u32, ok: bool, mut delivered: bool) {
-        let st = self.st();
-        let more = std::mem::replace(&mut st.ev(ev).more, NONE);
-        if more != NONE {
-            // Take the list out first: a waiter runs user code, which may
-            // interrupt a later waiter here (its token goes stale, so it is
-            // skipped) or reuse free lists.
-            let list = std::mem::take(&mut st.lists[more as usize]);
-            for &w in &list {
-                delivered |= self.notify(w, ev, ok);
-            }
+    sysv! {
+        /// The overflow waiters, and the check for an unhandled failure.
+        #[inline(never)]
+        fn fire_rest(&self, ev: u32, ok: bool, mut delivered: bool) {
             let st = self.st();
-            st.lists[more as usize] = list;
-            st.lists[more as usize].clear();
-            st.free_lists.push(more);
-        }
-        if !ok && !delivered {
-            self.unhandled(ev);
+            let more = std::mem::replace(&mut st.ev(ev).more, NONE);
+            if more != NONE {
+                // Take the list out first: a waiter runs user code, which may
+                // interrupt a later waiter here (its token goes stale, so it is
+                // skipped) or reuse free lists.
+                let list = std::mem::take(&mut st.lists[more as usize]);
+                for &w in &list {
+                    delivered |= self.notify(w, ev, ok);
+                }
+                let st = self.st();
+                st.lists[more as usize] = list;
+                st.lists[more as usize].clear();
+                st.free_lists.push(more);
+            }
+            if !ok && !delivered {
+                self.unhandled(ev);
+            }
         }
     }
 
@@ -1177,37 +1213,40 @@ impl Inner {
         p.token = p.token.wrapping_add(1);
     }
 
-    fn deliver_interrupt(&self, pid: u32, slot: u32) {
-        let st = self.st();
-        let (id, intr) = &mut st.pending[slot as usize];
-        let id = *id;
-        let intr = intr.take().unwrap();
-        st.free_pending.push(slot);
-        if !self.is_alive(pid, id) {
-            drop(intr);
-            return;
+    sysv! {
+        #[inline(never)]
+        fn deliver_interrupt(&self, pid: u32, slot: u32) {
+            let st = self.st();
+            let (id, intr) = &mut st.pending[slot as usize];
+            let id = *id;
+            let intr = intr.take().unwrap();
+            st.free_pending.push(slot);
+            if !self.is_alive(pid, id) {
+                drop(intr);
+                return;
+            }
+            self.detach(pid);
+            let st = self.st();
+            let p = st.proc(pid);
+            if !p.started {
+                // Never ran: it fails with the interrupt without running any code.
+                // `detach` bumped the token, so its queued start is stale.
+                let ev = p.event;
+                let task = p.task.take().unwrap();
+                st.free_procs.push(pid);
+                let s = st.ev(ev);
+                s.value.put(Error::Interrupted(intr));
+                s.ok = false;
+                s.state = EvState::Triggered;
+                Self::push_now(st, FIRE, ev, 0);
+                unsafe { free_task(self, task) };
+                return;
+            }
+            st.interrupt = Some(intr);
+            self.resume(pid);
+            // Delivered while the process waited on something that never looked.
+            drop(self.st().interrupt.take());
         }
-        self.detach(pid);
-        let st = self.st();
-        let p = st.proc(pid);
-        if !p.started {
-            // Never ran: it fails with the interrupt without running any code.
-            // `detach` bumped the token, so its queued start is stale.
-            let ev = p.event;
-            let task = p.task.take().unwrap();
-            st.free_procs.push(pid);
-            let s = st.ev(ev);
-            s.value.put(Error::Interrupted(intr));
-            s.ok = false;
-            s.state = EvState::Triggered;
-            Self::push_now(st, FIRE, ev, 0);
-            unsafe { free_task(self, task) };
-            return;
-        }
-        st.interrupt = Some(intr);
-        self.resume(pid);
-        // Delivered while the process waited on something that never looked.
-        drop(self.st().interrupt.take());
     }
 
     // --- conditions -----------------------------------------------------------
