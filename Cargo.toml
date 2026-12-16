@@ -9,7 +9,8 @@ publish = false
 name = "dse"
 
 [features]
-# Queue bakeoff variants. The default is the radix queue.
+# Queue bakeoff variants. The default is the radix queue with a sorted run.
+queue-radix = []
 queue-binary = []
 queue-quad = []
 # Bench only: count heap allocations and report them per sample.

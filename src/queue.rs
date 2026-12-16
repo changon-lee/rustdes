@@ -1,8 +1,9 @@
 //! The event queue: entries ordered by time, and by push order among equal times.
 //!
-//! Three interchangeable implementations, chosen at compile time for the queue
-//! bakeoff: a radix heap (default), a binary heap and a 4-ary heap. Every one
-//! pops in (time, push order) order and never reorders entries of equal time.
+//! Interchangeable implementations, chosen at compile time for the queue
+//! bakeoff: a radix heap with a sorted run for few entries (default), a plain
+//! radix heap, a binary heap and a 4-ary heap. Every one pops in (time, push
+//! order) order and never reorders entries of equal time.
 
 #![allow(dead_code)] // the bakeoff variants that the features did not select
 
@@ -29,7 +30,9 @@ pub(crate) fn time(k: u64) -> f64 {
     f64::from_bits(if k >> 63 == 1 { k & !(1 << 63) } else { !k })
 }
 
-#[cfg(not(any(feature = "queue-binary", feature = "queue-quad")))]
+#[cfg(not(any(feature = "queue-radix", feature = "queue-binary", feature = "queue-quad")))]
+pub(crate) type Queue = Adaptive;
+#[cfg(all(feature = "queue-radix", not(any(feature = "queue-binary", feature = "queue-quad"))))]
 pub(crate) type Queue = Radix;
 #[cfg(feature = "queue-binary")]
 pub(crate) type Queue = DHeap<2>;
@@ -153,6 +156,235 @@ impl Radix {
     pub fn peek_key(&self) -> Option<u64> {
         if self.head < self.b0.len() {
             return Some(self.last);
+        }
+        if self.mask == 0 {
+            return None;
+        }
+        Some(self.mins[self.mask.trailing_zeros() as usize])
+    }
+}
+
+
+/// The default queue: a radix heap that keeps its future entries in one
+/// sorted run while they are few.
+///
+/// Bucket 0 (`b0`, read from `head`) holds the entries at `last`, the key of
+/// the latest pop, in push order. The other entries are later. While at most
+/// `SMALL_MAX` of them wait they sit in `run`, sorted by key descending so the
+/// next to pop is last, and among equal keys the earlier push nearer the end:
+/// a push shifts the entries that pop before it up by one, from the end, and
+/// a refill moves the run's last key into b0. A push past `SMALL_MAX` files
+/// the run into radix buckets (as `Radix` does), and a refill that finds
+/// fewer than `SMALL_BACK` later entries sorts them back into the run.
+///
+/// The run makes a pop and push on a few scattered keys cheap (no bucket
+/// moves, one data-dependent branch per push); the buckets keep many entries
+/// cheap. A radix refill moves runs of equal keys together, so entries pushed
+/// at one time (many processes on one period) cost one bucket choice per run.
+pub(crate) struct Adaptive {
+    last: u64,
+    b0: Vec<Entry>,
+    head: usize,
+    run: Vec<Entry>,
+    radix: bool,
+    buckets: [Vec<Entry>; 64],
+    mins: [u64; 64],
+    mask: u64,
+    len: usize,
+}
+
+const SMALL_MAX: usize = 48;
+const SMALL_BACK: usize = 16;
+
+impl Adaptive {
+    pub fn new(now_key: u64) -> Self {
+        Adaptive {
+            last: now_key,
+            b0: Vec::new(),
+            head: 0,
+            run: Vec::new(),
+            radix: false,
+            buckets: std::array::from_fn(|_| Vec::new()),
+            mins: [u64::MAX; 64],
+            mask: 0,
+            len: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    fn file(&mut self, e: Entry) {
+        let x = e.key ^ self.last;
+        if x == 0 {
+            self.b0.push(e);
+        } else {
+            let i = (63 - x.leading_zeros()) as usize & 63;
+            self.buckets[i].push(e);
+            self.mins[i] = self.mins[i].min(e.key);
+            self.mask |= 1 << i;
+        }
+    }
+
+    #[inline(always)]
+    pub fn push(&mut self, e: Entry) {
+        debug_assert!(e.key >= self.last);
+        self.len += 1;
+        if self.radix {
+            self.file(e);
+        } else if e.key == self.last {
+            self.b0.push(e);
+        } else {
+            self.insert(e);
+        }
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, e: Entry) {
+        let n = self.run.len();
+        if n == SMALL_MAX {
+            return self.to_radix(e);
+        }
+        self.run.reserve(1);
+        // SAFETY: capacity > n; slots 0..n are initialized, and the loop writes
+        // slot i only after reading it into slot i + 1.
+        unsafe {
+            let p = self.run.as_mut_ptr();
+            let mut i = n;
+            while i > 0 && (*p.add(i - 1)).key <= e.key {
+                *p.add(i) = *p.add(i - 1);
+                i -= 1;
+            }
+            *p.add(i) = e;
+            self.run.set_len(n + 1);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn to_radix(&mut self, e: Entry) {
+        self.radix = true;
+        let mut run = std::mem::take(&mut self.run);
+        // From the end: earliest key first, and equal keys in push order.
+        for &r in run.iter().rev() {
+            self.file(r);
+        }
+        self.file(e);
+        run.clear();
+        self.run = run;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn to_run(&mut self) {
+        self.radix = false;
+        let mut all = std::mem::take(&mut self.run);
+        for b in &mut self.buckets {
+            all.append(b);
+        }
+        // Equal keys share a bucket, so they arrive in push order; the stable
+        // sort keeps it, and the reversal puts the earliest push last.
+        all.sort_by_key(|e| e.key);
+        all.reverse();
+        self.run = all;
+        self.mins = [u64::MAX; 64];
+        self.mask = 0;
+    }
+
+    #[inline(always)]
+    pub fn pop_before(&mut self, limit: u64) -> Option<Entry> {
+        if self.head == self.b0.len() {
+            if !self.refill(limit) {
+                return None;
+            }
+        } else if self.last >= limit {
+            return None;
+        }
+        self.len -= 1;
+        // SAFETY: head < b0.len(), checked above or established by refill.
+        let e = unsafe { *self.b0.get_unchecked(self.head) };
+        self.head += 1;
+        Some(e)
+    }
+
+    /// Move the next key's entries into the empty b0, if that key is below `limit`.
+    #[inline(never)]
+    fn refill(&mut self, limit: u64) -> bool {
+        self.b0.clear();
+        self.head = 0;
+        if self.radix && self.len < SMALL_BACK {
+            self.to_run();
+        }
+        if !self.radix {
+            let Some(&first) = self.run.last() else { return false };
+            if first.key >= limit {
+                return false;
+            }
+            self.last = first.key;
+            while let Some(&e) = self.run.last() {
+                if e.key != first.key {
+                    break;
+                }
+                self.run.pop();
+                self.b0.push(e);
+            }
+            return true;
+        }
+        if self.mask == 0 {
+            return false;
+        }
+        let i = self.mask.trailing_zeros() as usize;
+        let min = self.mins[i];
+        if min >= limit {
+            return false;
+        }
+        let mut bucket = std::mem::take(&mut self.buckets[i]);
+        self.mins[i] = u64::MAX;
+        self.mask &= !(1 << i);
+        self.last = min;
+        let mut rest = &bucket[..];
+        while let Some(&first) = rest.first() {
+            let n = rest.iter().position(|e| e.key != first.key).unwrap_or(rest.len());
+            let x = first.key ^ min;
+            if x == 0 {
+                self.b0.extend_from_slice(&rest[..n]);
+            } else {
+                let j = (63 - x.leading_zeros()) as usize & 63;
+                self.buckets[j].extend_from_slice(&rest[..n]);
+                self.mins[j] = self.mins[j].min(first.key);
+                self.mask |= 1 << j;
+            }
+            rest = &rest[n..];
+        }
+        bucket.clear();
+        self.buckets[i] = bucket;
+        true
+    }
+
+    /// Remove every entry, leaving `last` (and so the clock's floor) alone.
+    pub fn drain(&mut self) -> Vec<Entry> {
+        let mut all: Vec<Entry> = self.b0.drain(self.head..).collect();
+        self.b0.clear();
+        self.head = 0;
+        all.append(&mut self.run);
+        for b in &mut self.buckets {
+            all.append(b);
+        }
+        self.mins = [u64::MAX; 64];
+        self.mask = 0;
+        self.len = 0;
+        self.radix = false;
+        all
+    }
+
+    pub fn peek_key(&self) -> Option<u64> {
+        if self.head < self.b0.len() {
+            return Some(self.last);
+        }
+        if !self.radix {
+            return self.run.last().map(|e| e.key);
         }
         if self.mask == 0 {
             return None;
@@ -324,6 +556,12 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_pops_in_time_then_push_order() {
+        let mut q = Adaptive::new(key(0.0));
+        order(|q: &mut Adaptive, e| q.push(e), |q, l| q.pop_before(l), &mut q);
+    }
+
+    #[test]
     fn heaps_pop_in_time_then_push_order() {
         let mut q = DHeap::<2>::new(key(0.0));
         order(|q: &mut DHeap<2>, e| q.push(e), |q, l| q.pop_before(l), &mut q);
@@ -397,6 +635,7 @@ mod tests {
         model(Radix::new(key(0.0)), |q, e| q.push(e), |q, l| q.pop_before(l), |q| q.peek_key(), |q| q.drain());
         model(DHeap::<2>::new(key(0.0)), |q, e| q.push(e), |q, l| q.pop_before(l), |q| q.peek_key(), |q| q.drain());
         model(DHeap::<4>::new(key(0.0)), |q, e| q.push(e), |q, l| q.pop_before(l), |q| q.peek_key(), |q| q.drain());
+        model(Adaptive::new(key(0.0)), |q, e| q.push(e), |q, l| q.pop_before(l), |q| q.peek_key(), |q| q.drain());
     }
 
     #[test]

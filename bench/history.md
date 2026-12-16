@@ -119,3 +119,35 @@ generic EventSet::each                      -      -        18.403      -       
 serve put/get at once                       -      -        -           -           -      -      3.380  3.508  keep
 event slot +64 bytes (probe only)           -      8.532    20.571      -           4.108  -      3.473  3.663  conditions +10%, others +1-3%
 ```
+
+## Second round: every workload toward 105x
+
+Numbers from `bench/ab.py` unless noted: the build before and after each
+change, run alternately in fresh processes (10 rounds per side, 5 timed reps
+per round, 300 ms warm-up), median ms over all samples. z is the rank-sum
+score over per-run medians; A/A runs of one build stay within 3% and
+|z| < 1.5, so smaller changes are noise.
+
+### Sorted run for few entries, run-aware radix refills (kept)
+
+The queue keeps its future entries in one run sorted by key (descending, so
+a pop takes the last) while at most 48 wait, and in the radix buckets past
+that; a refill that finds fewer than 16 sorts them back. A radix refill
+moves each run of equal keys with one bucket choice. Profile before: the
+radix refill was 18 to 20% of store and tank (few entries at scattered
+times, a refill on nearly every pop); after: 5%.
+
+```text
+workload    before  after   delta     z
+clock        6.139  5.584   -9.0%  -3.8
+handoff      8.318  8.466   +1.8%  +0.8
+conditions  18.399 18.395   -0.0%  +0.3
+interrupts   7.851  7.401   -5.7%  -3.3
+bank         3.888  3.956   +1.8%  +1.7
+jobs         3.917  3.931   +0.4%  +0.2
+store        3.273  3.159   -3.5%  -3.6
+tank         3.433  3.429   -0.1%  +0.1
+```
+
+Tried and dropped: a run of at most 24 (bank, about 36 entries, then stays
+in the buckets: +6.2%, z +3.6, against the 48 run).
