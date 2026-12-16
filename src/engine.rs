@@ -96,16 +96,35 @@ pub(crate) trait Task {
 }
 
 impl<T: 'static, F: Future<Output = Result<T, Error>>> Task for F {
+    /// Poll once. When the future returns, its process is retired and the
+    /// future dropped and its memory given back here, where its type (so its
+    /// size class, and the drop of a finished async block: nothing) is known.
     #[inline]
-    fn poll_task(self: Pin<&mut Self>, inner: &Inner, ev: u32) -> Poll<()> {
+    fn poll_task(mut self: Pin<&mut Self>, inner: &Inner, ev: u32) -> Poll<()> {
         let mut cx = Context::from_waker(Waker::noop());
-        match self.poll(&mut cx) {
+        match self.as_mut().poll(&mut cx) {
             Poll::Ready(r) => {
                 inner.finish(ev, r);
+                inner.retire_current();
+                // SAFETY: the slot no longer holds the task (retire_current),
+                // nothing else points to it, and it is not touched after this.
+                unsafe {
+                    let p = Pin::get_unchecked_mut(self) as *mut F;
+                    std::ptr::drop_in_place(p);
+                    free_task_memory::<F>(inner, p);
+                }
                 Poll::Ready(())
             }
             Poll::Pending => Poll::Pending,
         }
+    }
+}
+
+/// Give back the memory of a dropped task of type F.
+unsafe fn free_task_memory<F>(inner: &Inner, p: *mut F) {
+    match TaskPool::class(Layout::new::<F>()) {
+        Some(class) => inner.st().pool.give(class, NonNull::new(p.cast()).unwrap()),
+        None => unsafe { std::alloc::dealloc(p.cast(), Layout::new::<F>()) },
     }
 }
 
@@ -426,29 +445,30 @@ impl Inner {
         // SAFETY: a live process (its token matched) has its task.
         let task = unsafe { p.task.unwrap_unchecked() }.as_ptr();
         st.current = pid;
-        // SAFETY: the task is a leaked Box, alive until `retire`, and never polled re-entrantly.
-        let ready = unsafe { Pin::new_unchecked(&mut *task) }.poll_task(self, ev).is_ready();
+        // SAFETY: the task is a leaked Box or pool block, alive until its
+        // poll returns Ready (which frees it), and never polled re-entrantly.
+        let _ = unsafe { Pin::new_unchecked(&mut *task) }.poll_task(self, ev);
         let st = self.st();
         st.current = NONE;
         if st.interrupt.is_some() {
             // Delivered while the process waited on something that never looked.
             drop(st.interrupt.take());
         }
-        if ready {
-            self.retire(pid);
-        }
     }
 
-    /// Free the slot of a finished process.
+    /// Free the slot of the polled process, whose future just returned; the
+    /// caller drops the future and frees its memory. No process is current
+    /// afterwards (the drop may run user code).
     #[inline(never)]
-    fn retire(&self, pid: u32) {
+    fn retire_current(&self) {
         let st = self.st();
+        let pid = st.current;
         let p = st.proc(pid);
-        let task = p.task.take().unwrap();
+        p.task = None;
         p.waiting_on = NONE;
         p.token = p.token.wrapping_add(1);
         st.free_procs.push(pid);
-        unsafe { free_task(self, task) };
+        st.current = NONE;
     }
 
     /// Process a triggered event: wake its waiters in the order they came.

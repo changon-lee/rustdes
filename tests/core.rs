@@ -535,6 +535,44 @@ fn dropping_the_simulation_drops_its_pending_processes() {
 }
 
 #[test]
+fn a_finished_process_drops_its_future_once_and_outside_any_process() {
+    // A hand-written future that keeps its state after returning: finishing
+    // the process drops it (once), with no process active, and its memory
+    // serves later processes.
+    struct Once {
+        drops: Rc<std::cell::Cell<u32>>,
+        sim: Sim,
+        seen: Log<bool>,
+    }
+    impl std::future::Future for Once {
+        type Output = Result<u8, Error>;
+        fn poll(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+            std::task::Poll::Ready(Ok(7))
+        }
+    }
+    impl Drop for Once {
+        fn drop(&mut self) {
+            self.drops.set(self.drops.get() + 1);
+            self.seen.push(self.sim.active_process().is_none());
+        }
+    }
+    let sim = Sim::new();
+    let drops = Rc::new(std::cell::Cell::new(0));
+    let seen = Log::new();
+    let first = sim.process(Once { drops: drops.clone(), sim: sim.clone(), seen: seen.clone() });
+    sim.run();
+    assert_eq!(drops.get(), 1);
+    assert_eq!(seen.get(), [true]);
+    assert_eq!(sim.run_until_event(&first).unwrap(), 7);
+    for _ in 0..3 {
+        sim.process(Once { drops: drops.clone(), sim: sim.clone(), seen: seen.clone() });
+    }
+    sim.run();
+    drop(sim);
+    assert_eq!(drops.get(), 4);
+}
+
+#[test]
 fn running_from_inside_a_process_panics() {
     let sim = Sim::new();
     let s = sim.clone();

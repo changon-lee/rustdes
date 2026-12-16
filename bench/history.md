@@ -408,3 +408,27 @@ tank         2.413  2.416   +0.1%  +0.2
 A 32-byte process slot (the process id moved to its own table) measured
 neutral (handoff -1.2% z -2.0, tank +2.5% z +1.6, the rest within noise)
 and was not kept.
+
+### Retire a finished process inside its typed poll (kept)
+
+When a process's future returned, the run loop called `retire`, which freed
+the future through its vtable: the size and alignment from the vtable for
+the pool class, then an indirect call to the drop (nothing to do for a
+finished async block). The typed `poll_task` now does it on `Ready`: it
+retires the slot (no process is current afterwards), drops the future with
+its type known (the compiler sees the finished state), and gives the block
+to its pool class, a constant. A new test pins that a hand-written future
+is dropped once, with no process active, and that its memory serves later
+processes.
+
+```text
+workload    before  after   delta     z
+clock        5.009  5.074   +1.3%  +0.8
+handoff      6.431  6.465   +0.5%  +1.2
+conditions  13.169 13.215   +0.4%  -0.1
+interrupts   6.788  6.720   -1.0%  -0.4
+bank         3.220  3.107   -3.5%  -2.2
+jobs         3.145  3.014   -4.2%  -2.7
+store        2.417  2.392   -1.0%  -0.7
+tank         2.448  2.426   -0.9%  +0.2
+```
