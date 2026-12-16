@@ -378,10 +378,10 @@ impl Future for Acquire {
         let inner = &req.sh.inner;
         if !this.registered {
             this.registered = true;
-            inner.wait_on(req.ev);
-            return Poll::Pending;
-        }
-        if let Some(i) = inner.take_interrupt() {
+            if !inner.wait_on(req.ev) {
+                return Poll::Pending;
+            }
+        } else if let Some(i) = inner.take_interrupt() {
             return Poll::Ready(Err(Error::Interrupted(i)));
         }
         Poll::Ready(Ok(this.req.take().unwrap()))

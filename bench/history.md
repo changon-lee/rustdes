@@ -202,3 +202,29 @@ jobs         3.809  3.774   -0.9%  -0.3
 store        2.995  2.998   +0.1%  -0.3
 tank         3.197  3.176   -0.7%  -0.7
 ```
+
+### Process a triggered event in place when it is next and awaited alone (kept)
+
+A put, get or request served at once is triggered (queued at the current
+time) and then awaited by the process that made it. When its queue entry is
+the very next one and nothing else waits for it, the run loop would pop it,
+mark it processed and resume that process, with nothing in between. The
+wait now does exactly that in place and the process goes on, saving the
+return to the run loop, the waiter registration and the second poll. Only
+inside `run`, `run_until` and `run_until_event`: `step` still stops between
+the two (a new test pins it, and another pins the order against entries
+queued before and after the put). Served-at-once waits done in place:
+store 28108 of 40000, tank 30742 of 40000, bank 3641 of 20000 (most bank
+customers queue for a teller), jobs 4472 of 24918.
+
+```text
+workload    before  after   delta     z
+clock        5.524  5.479   -0.8%  -1.0
+handoff      7.321  7.437   +1.6%  +0.8
+conditions  14.844 14.888   +0.3%  +0.5
+interrupts   7.255  7.319   +0.9%  +0.6
+bank         3.839  3.844   +0.1%  -0.2
+jobs         3.798  3.755   -1.1%  -1.2
+store        2.996  2.725   -9.0%  -3.2
+tank         3.230  2.920   -9.6%  -3.8
+```

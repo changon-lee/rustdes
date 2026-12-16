@@ -71,10 +71,10 @@ impl<W: Waitable + Unpin> Future for Wait<W> {
         let inner = this.w.engine();
         if !this.registered {
             this.registered = true;
-            inner.wait_on(this.w.slot());
-            return Poll::Pending;
-        }
-        if let Some(i) = inner.take_interrupt() {
+            if !inner.wait_on(this.w.slot()) {
+                return Poll::Pending;
+            }
+        } else if let Some(i) = inner.take_interrupt() {
             return Poll::Ready(Err(Error::Interrupted(i)));
         }
         Poll::Ready(inner.outcome(this.w.slot()).map(|()| this.w.output()))

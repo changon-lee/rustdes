@@ -105,7 +105,7 @@ impl Sim {
     /// When called from inside a process.
     pub fn step(&self) -> bool {
         self.inner.assert_outside_process();
-        self.inner.step_before(u64::MAX)
+        self.inner.step_one()
     }
 
     /// Run until the queue is empty.
@@ -143,7 +143,7 @@ impl Sim {
         // run_until_event is the event's waiter: its failure is returned, not a panic.
         self.inner.st().ev(event.slot()).defused = true;
         while self.inner.state(event.slot()) != EvState::Processed {
-            assert!(self.inner.step_before(u64::MAX), "dse: the queue ran empty before the event was processed");
+            assert!(self.inner.step_batch(), "dse: the queue ran empty before the event was processed");
         }
         self.inner.outcome(event.slot()).map(|()| event.output())
     }

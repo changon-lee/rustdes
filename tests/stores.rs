@@ -48,6 +48,59 @@ fn puts_and_gets_are_served_at_once_and_processed_through_the_queue() {
 }
 
 #[test]
+fn a_put_served_at_once_resumes_its_putter_in_queue_order() {
+    // The put is processed (and its putter resumed) after the entries queued
+    // at that time before it, and before the ones queued after it.
+    let sim = Sim::new();
+    let store = Store::unbounded(&sim);
+    let log = Log::new();
+    let (first, second) = (sim.event::<()>(), sim.event::<()>());
+    for (name, ev) in [("waiter on first", first.clone()), ("waiter on second", second.clone())] {
+        let (s, l) = (sim.clone(), log.clone());
+        sim.process(async move {
+            ev.await?;
+            l.push((name, s.now()));
+            Ok(())
+        });
+    }
+    let (s, st, l) = (sim.clone(), store.clone(), log.clone());
+    sim.process(async move {
+        s.wait(1.0).await?;
+        first.succeed(()); // queued before the put
+        st.put(1).await?;
+        l.push(("putter, first put", s.now()));
+        st.put(2).await?; // nothing queued before it: no wait for others
+        l.push(("putter, second put", s.now()));
+        second.succeed(()); // queued after the put
+        Ok(())
+    });
+    sim.run();
+    assert_eq!(
+        log.get(),
+        [("waiter on first", 1.0), ("putter, first put", 1.0), ("putter, second put", 1.0), ("waiter on second", 1.0)]
+    );
+}
+
+#[test]
+fn step_stops_between_a_put_served_at_once_and_its_putter() {
+    let sim = Sim::new();
+    let store = Store::unbounded(&sim);
+    let log = Log::new();
+    let (st, l) = (store.clone(), log.clone());
+    sim.process(async move {
+        st.put(1).await?;
+        l.push("resumed");
+        Ok(())
+    });
+    assert!(sim.step()); // the process starts, puts, and waits for the put
+    assert_eq!(store.len(), 1);
+    assert!(log.get().is_empty());
+    assert_eq!(sim.peek(), 0.0); // the put's processing is still queued
+    assert!(sim.step());
+    assert_eq!(log.get(), ["resumed"]);
+}
+
+#[test]
 fn waiting_gets_are_served_in_call_order() {
     let sim = Sim::new();
     let store = Store::unbounded(&sim);

@@ -139,6 +139,18 @@ impl Radix {
         Some(e)
     }
 
+    /// Pop the next entry if it is at the current key and has `target`.
+    #[inline(always)]
+    pub fn take_next_if(&mut self, target: u32) -> bool {
+        if self.head < self.b0.len() && self.b0[self.head].target == target {
+            self.head += 1;
+            self.len -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Move the first non-empty bucket down, if its smallest key is below `limit`.
     #[inline(never)]
     fn refill(&mut self, limit: u64) -> bool {
@@ -337,6 +349,18 @@ impl Adaptive {
         Some(e)
     }
 
+    /// Pop the next entry if it is at the current key and has `target`.
+    #[inline(always)]
+    pub fn take_next_if(&mut self, target: u32) -> bool {
+        if self.head < self.b0.len() && self.b0[self.head].target == target {
+            self.head += 1;
+            self.len -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Move the next key's entries into the empty b0, if that key is below `limit`.
     #[inline(never)]
     fn refill(&mut self, limit: u64) -> bool {
@@ -495,6 +519,18 @@ impl<const D: usize> DHeap<D> {
             }
             _ => None,
         }
+    }
+
+    /// Pop the next entry if it is at the current key and has `target`.
+    pub fn take_next_if(&mut self, target: u32) -> bool {
+        if self.heap.first().is_some_and(|top| top.key == self.cur) {
+            return false;
+        }
+        if self.ring.front().is_some_and(|e| e.target == target) {
+            self.ring.pop_front();
+            return true;
+        }
+        false
     }
 
     fn pop_heap(&mut self) -> Entry {

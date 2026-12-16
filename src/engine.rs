@@ -206,6 +206,9 @@ pub(crate) struct State {
     pub stamp: u64,
     next_id: u64,
     pool: TaskPool,
+    /// True inside `run`, `run_until` and `run_until_event`, where nothing
+    /// can look between two queue entries; false for `step`.
+    batch: bool,
 }
 
 impl State {
@@ -326,6 +329,7 @@ impl Inner {
                 stamp: 0,
                 next_id: 0,
                 pool: TaskPool { classes: Vec::new() },
+                batch: false,
             }),
         }
     }
@@ -361,7 +365,24 @@ impl Inner {
     /// Process every entry due before `limit`.
     #[inline(never)]
     pub(crate) fn run_before(&self, limit: u64) {
+        self.st().batch = true;
         while self.step_before(limit) {}
+        self.st().batch = false;
+    }
+
+    /// Process one entry, as `step` does: one entry per call, nothing in place.
+    pub(crate) fn step_one(&self) -> bool {
+        self.st().batch = false;
+        self.step_before(u64::MAX)
+    }
+
+    /// Process one entry within a run (`run_until_event`): entries may be
+    /// processed in place, since the caller looks only between steps.
+    pub(crate) fn step_batch(&self) -> bool {
+        self.st().batch = true;
+        let more = self.step_before(u64::MAX);
+        self.st().batch = false;
+        more
     }
 
     pub(crate) fn peek(&self) -> f64 {
@@ -655,22 +676,48 @@ impl Inner {
         pid
     }
 
-    /// Make the current process wait for event `ev`.
+    /// Make the current process wait for event `ev`. Returns true if the
+    /// event was processed in place, so the wait is over.
+    ///
+    /// In place: if `ev` is triggered, nothing else waits for it, and its
+    /// queue entry is the very next one, the run loop would next pop that
+    /// entry, mark the event processed and resume this process, with nothing
+    /// running in between. Doing that here, and letting the process go on,
+    /// is the same sequence of effects without the round trip. Only inside a
+    /// run (`batch`): `step` must stop between the two.
     #[inline(always)]
-    pub(crate) fn wait_on(&self, ev: u32) {
+    pub(crate) fn wait_on(&self, ev: u32) -> bool {
         let st = self.st();
         let pid = Self::current(st);
         let p = st.proc(pid);
         p.token = p.token.wrapping_add(1);
         let token = p.token;
-        if st.ev(ev).state == EvState::Processed {
-            // Already processed: resume through the queue at the current time.
-            let now = st.now;
-            Self::push(st, now, WAKE, pid, token);
-        } else {
-            st.proc(pid).waiting_on = ev;
-            st.add_waiter(ev, waiter(false, pid, token));
+        let (state, alone) = {
+            let s = st.ev(ev);
+            (s.state, s.waiter == NO_WAITER && s.more == NONE)
+        };
+        match state {
+            EvState::Processed => {
+                // Already processed: resume through the queue at the current time.
+                let now = st.now;
+                Self::push(st, now, WAKE, pid, token);
+            }
+            EvState::Triggered if st.batch && alone && st.queue.take_next_if(FIRE << KIND_SHIFT | ev) => {
+                st.stamp += 1;
+                let stamp = st.stamp;
+                let s = st.ev(ev);
+                s.state = EvState::Processed;
+                s.stamp = stamp;
+                // The queue's reference; the awaited handle keeps the slot.
+                s.refs -= 1;
+                return true;
+            }
+            _ => {
+                st.proc(pid).waiting_on = ev;
+                st.add_waiter(ev, waiter(false, pid, token));
+            }
         }
+        false
     }
 
     /// Make the current process wait `delay` time units.
