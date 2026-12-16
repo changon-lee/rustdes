@@ -144,6 +144,24 @@ impl Radix {
         Some(e)
     }
 
+    /// Settling at once (see `Adaptive::position`) is for the default queue only.
+    #[inline(always)]
+    pub fn now_empty(&self, _now_key: u64) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub fn position(&self) -> u64 {
+        0
+    }
+
+    #[inline(always)]
+    pub fn bump(&mut self) {}
+
+    pub fn push_front_now(&mut self, _e: Entry) {
+        unreachable!("dse: only the default queue settles operations at once")
+    }
+
     /// Pop the next entry if it is at the current key and has `target`.
     #[inline(always)]
     pub fn take_next_if(&mut self, target: u32) -> bool {
@@ -238,6 +256,8 @@ pub(crate) struct Adaptive {
     /// (no time maps to it) when unset; a refill unsets it.
     hot_key: u64,
     hot_i: usize,
+    /// Bumped whenever b0 restarts (`head` back to 0), so `position` grows.
+    restarts: u32,
 }
 
 const SMALL_MAX: usize = 48;
@@ -257,6 +277,7 @@ impl Adaptive {
             len: 0,
             hot_key: u64::MAX,
             hot_i: 0,
+            restarts: 0,
         }
     }
 
@@ -409,8 +430,41 @@ impl Adaptive {
         unsafe { self.run.set_len(n - 1) };
         self.b0.clear();
         self.head = 0;
+        self.restarts += 1;
         self.last = e.key;
         Some(e)
+    }
+
+    /// Whether nothing is queued at the current key `now_key`.
+    #[inline(always)]
+    pub fn now_empty(&self, now_key: u64) -> bool {
+        self.head == self.b0.len() && self.last == now_key
+    }
+
+    /// Where the queue stands: grows with every pop, never shrinks. Two equal
+    /// positions mean nothing was popped in between.
+    #[inline(always)]
+    pub fn position(&self) -> u64 {
+        (self.restarts as u64) << 32 | self.head as u64
+    }
+
+    /// Move the position on without a pop.
+    #[inline(always)]
+    pub fn bump(&mut self) {
+        self.restarts += 1;
+    }
+
+    /// Put an entry at the current key in front of every queued one.
+    pub fn push_front_now(&mut self, e: Entry) {
+        debug_assert_eq!(e.key, self.last);
+        self.len += 1;
+        self.restarts += 1;
+        if self.head > 0 {
+            self.head -= 1;
+            self.b0[self.head] = e;
+        } else {
+            self.b0.insert(0, e);
+        }
     }
 
     /// Pop the next entry if it is at the current key and has `target`.
@@ -430,6 +484,7 @@ impl Adaptive {
     fn refill(&mut self, limit: u64) -> bool {
         self.b0.clear();
         self.head = 0;
+        self.restarts += 1;
         self.hot_key = u64::MAX;
         if self.radix && self.len < SMALL_BACK {
             self.to_run();
@@ -489,6 +544,7 @@ impl Adaptive {
         for b in &mut self.buckets {
             all.append(b);
         }
+        self.restarts += 1;
         self.mins = [u64::MAX; 64];
         self.mask = 0;
         self.len = 0;
@@ -590,6 +646,24 @@ impl<const D: usize> DHeap<D> {
             }
             _ => None,
         }
+    }
+
+    /// Settling at once (see `Adaptive::position`) is for the default queue only.
+    #[inline(always)]
+    pub fn now_empty(&self, _now_key: u64) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub fn position(&self) -> u64 {
+        0
+    }
+
+    #[inline(always)]
+    pub fn bump(&mut self) {}
+
+    pub fn push_front_now(&mut self, _e: Entry) {
+        unreachable!("dse: only the default queue settles operations at once")
     }
 
     /// Pop the next entry if it is at the current key and has `target`.

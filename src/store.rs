@@ -1,14 +1,14 @@
 //! Store, FilterStore and PriorityStore: items passed between processes.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, VecDeque};
 use std::rc::Rc;
 
 use crate::Sim;
 use crate::container::live;
-use crate::engine::{EvKind, EvState, Inner};
-use crate::event::{Waitable, into_future, lifecycle, sealed};
+use crate::engine::{EvKind, EvState, Inner, SETTLED};
+use crate::event::{Waitable, into_future, op_lifecycle, sealed};
 use crate::queue;
 
 /// An item of a PriorityStore, lowest (key, seq) first. Items are never compared.
@@ -198,8 +198,6 @@ impl<T: 'static> Shared<T> {
 
     fn put(self: &Rc<Self>, item: T, priority: f64) -> Put<T> {
         assert!(!priority.is_nan(), "dse: a priority must not be nan");
-        let ev = self.inner.alloc_event(EvKind::Op, 1);
-        let epoch = self.inner.st().ev(ev).epoch;
         let mut c = self.core.borrow_mut();
         if c.dead_puts >= 32 && c.dead_puts * 2 >= c.puts.len() {
             let inner = &self.inner;
@@ -207,42 +205,63 @@ impl<T: 'static> Shared<T> {
             c.dead_puts = 0;
         }
         let key = queue::key(priority);
-        if c.puts.is_empty() && c.len() < c.capacity {
-            // Served at once, exactly as serve() would take it from the queue.
-            c.add(item, key);
-            self.inner.trigger(ev, true);
-        } else {
-            c.puts.push_back(PutOp { ev, epoch, key, item });
-        }
+        // Served at once, exactly as serve() would take it from the queue.
+        let at_once = c.puts.is_empty() && c.len() < c.capacity;
+        let settled = if at_once { self.inner.settle_now() } else { None };
+        let (ev, pos) = match settled {
+            Some(pos) => {
+                c.add(item, key);
+                (SETTLED, pos)
+            }
+            None => {
+                let ev = self.inner.alloc_event(EvKind::Op, 1);
+                if at_once {
+                    c.add(item, key);
+                    self.inner.trigger(ev, true);
+                } else {
+                    let epoch = self.inner.st().ev(ev).epoch;
+                    c.puts.push_back(PutOp { ev, epoch, key, item });
+                }
+                (ev, 0)
+            }
+        };
         if c.waiting() {
             c.serve(&self.inner);
         }
         drop(c);
-        Put { sh: self.clone(), ev }
+        Put { sh: self.clone(), ev: Cell::new(ev), pos }
     }
 
     fn get(self: &Rc<Self>, filter: Option<Filter<T>>) -> Get<T> {
-        let ev = self.inner.alloc_event(EvKind::Op, 1);
-        let epoch = self.inner.st().ev(ev).epoch;
         let mut c = self.core.borrow_mut();
         if c.dead_gets >= 32 && c.dead_gets * 2 >= c.gets.len() {
             let inner = &self.inner;
             c.gets.retain(|op| live(inner, op.ev, op.epoch));
             c.dead_gets = 0;
         }
-        if filter.is_none() && c.gets.is_empty() && c.len() > 0 && !matches!(c.items, Items::Filter(_)) {
-            // Served at once, exactly as serve() would: no waiting put can be
-            // ahead of it, since puts wait only while the store is full.
-            let item = c.take();
-            self.inner.succeed(ev, item);
-        } else {
-            c.gets.push_back(GetOp { ev, epoch, filter });
-        }
+        // Served at once, exactly as serve() would: no waiting put can be
+        // ahead of it, since puts wait only while the store is full.
+        let at_once = filter.is_none() && c.gets.is_empty() && c.len() > 0 && !matches!(c.items, Items::Filter(_));
+        let settled = if at_once { self.inner.settle_now() } else { None };
+        let (ev, pos, item) = match settled {
+            Some(pos) => (SETTLED, pos, Some(c.take())),
+            None => {
+                let ev = self.inner.alloc_event(EvKind::Op, 1);
+                if at_once {
+                    let item = c.take();
+                    self.inner.succeed(ev, item);
+                } else {
+                    let epoch = self.inner.st().ev(ev).epoch;
+                    c.gets.push_back(GetOp { ev, epoch, filter });
+                }
+                (ev, 0, None)
+            }
+        };
         if c.waiting() {
             c.serve(&self.inner);
         }
         drop(c);
-        Get { sh: self.clone(), ev }
+        Get { sh: self.clone(), ev: Cell::new(ev), pos, item: Cell::new(item) }
     }
 
     /// Withdraw op `ev` if it still waits, then release the handle's reference.
@@ -427,7 +446,10 @@ impl<T: 'static> PriorityStore<T> {
 #[must_use = "dropping a waiting put withdraws it"]
 pub struct Put<T: 'static> {
     sh: Rc<Shared<T>>,
-    ev: u32,
+    /// Its event, or `SETTLED` (served at once with no event, at queue
+    /// position `pos`) until something needs an event and makes one.
+    ev: Cell<u32>,
+    pos: u64,
 }
 
 /// A get from a store. It succeeds with the item it took; the first read of
@@ -436,34 +458,72 @@ pub struct Put<T: 'static> {
 #[must_use = "dropping a waiting get withdraws it"]
 pub struct Get<T: 'static> {
     sh: Rc<Shared<T>>,
-    ev: u32,
+    /// As `Put::ev`; a settled get keeps its item in `item` until read.
+    ev: Cell<u32>,
+    pos: u64,
+    item: Cell<Option<T>>,
 }
 
 impl<T: 'static> Put<T> {
     /// Withdraw the put if it still waits. Does nothing once it was served.
     pub fn cancel(self) {}
 
-    lifecycle!(sh.inner; ev);
+    op_lifecycle!(sh.inner);
+
+    /// The event of a put that settled at once, made when first needed.
+    #[cold]
+    #[inline(never)]
+    fn late_slot(&self) -> u32 {
+        let inner = &self.sh.inner;
+        let ev = inner.alloc_event(EvKind::Op, 1);
+        inner.settle_late(ev, self.pos);
+        self.ev.set(ev);
+        ev
+    }
 }
 
 impl<T: 'static> Get<T> {
     /// Withdraw the get if it still waits. Does nothing once it was served.
     pub fn cancel(self) {}
 
-    lifecycle!(sh.inner; ev);
+    op_lifecycle!(sh.inner);
+
+    /// The event of a get that settled at once, made when first needed,
+    /// with the item if it was not read yet.
+    #[cold]
+    #[inline(never)]
+    fn late_slot(&self) -> u32 {
+        let inner = &self.sh.inner;
+        let ev = inner.alloc_event(EvKind::Op, 1);
+        if let Some(item) = self.item.take() {
+            inner.st().ev(ev).value.put(item);
+        }
+        inner.settle_late(ev, self.pos);
+        self.ev.set(ev);
+        ev
+    }
 }
 
 impl<T: 'static> Drop for Put<T> {
     fn drop(&mut self) {
-        self.sh.drop_op(self.ev, false);
+        let ev = self.ev.get();
+        if ev != SETTLED {
+            self.sh.drop_op(ev, false);
+        }
     }
 }
 
 impl<T: 'static> Drop for Get<T> {
     fn drop(&mut self) {
-        self.sh.drop_op(self.ev, true);
+        let ev = self.ev.get();
+        if ev != SETTLED {
+            self.sh.drop_op(ev, true);
+        }
     }
 }
+
+// Nothing pins a get's item: awaiting moves it out by value.
+impl<T: 'static> Unpin for Get<T> {}
 
 impl<T: 'static> sealed::Sealed for Put<T> {}
 impl<T: 'static> sealed::Sealed for Get<T> {}
@@ -476,10 +536,15 @@ impl<T: 'static> Waitable for Put<T> {
     }
     #[inline]
     fn slot(&self) -> u32 {
-        self.ev
+        let ev = self.ev.get();
+        if ev != SETTLED { ev } else { self.late_slot() }
     }
     #[inline]
     fn output(&self) {}
+    #[inline(always)]
+    fn settled(&self) -> bool {
+        self.ev.get() == SETTLED
+    }
 }
 
 impl<T: 'static> Waitable for Get<T> {
@@ -490,11 +555,19 @@ impl<T: 'static> Waitable for Get<T> {
     }
     #[inline]
     fn slot(&self) -> u32 {
-        self.ev
+        let ev = self.ev.get();
+        if ev != SETTLED { ev } else { self.late_slot() }
+    }
+    #[inline(always)]
+    fn settled(&self) -> bool {
+        self.ev.get() == SETTLED
     }
     #[inline]
     fn output(&self) -> T {
-        let v = &mut self.sh.inner.st().ev(self.ev).value;
+        if self.ev.get() == SETTLED {
+            return self.item.take().expect("dse: the item of this get was already taken");
+        }
+        let v = &mut self.sh.inner.st().ev(self.ev.get()).value;
         assert!(v.is_set(), "dse: the item of this get was already taken");
         unsafe { v.take::<T>() }
     }

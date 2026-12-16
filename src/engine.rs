@@ -235,6 +235,11 @@ pub(crate) struct State {
     /// True inside `run`, `run_until` and `run_until_event`, where nothing
     /// can look between two queue entries; false for `step`.
     batch: bool,
+    /// True inside `run` and `run_until` only, where an operation served at
+    /// once may settle without an event (`settle_now`).
+    settle: bool,
+    /// The queue position of the latest operation settled at once.
+    settled_at: u64,
     /// The engine's own `Rc` pointer, for the counts event slots hold.
     me: *const Inner,
 }
@@ -319,6 +324,9 @@ pub struct Inner {
     st: UnsafeCell<State>,
 }
 
+/// The `ev` of an operation's handle that settled at once, with no event.
+pub(crate) const SETTLED: u32 = NONE - 1;
+
 /// A handle's pointer to the engine. It holds no count of its own: every
 /// live event slot but an operation's holds one strong count of the engine's
 /// `Rc`, taken when the slot is made and given back when it is freed, so a
@@ -395,6 +403,8 @@ impl Inner {
                 next_id: 0,
                 pool: TaskPool { classes: Vec::new() },
                 batch: false,
+                settle: false,
+                settled_at: u64::MAX,
                 me: std::ptr::null(),
             }),
         }
@@ -446,9 +456,16 @@ impl Inner {
     /// Process every entry due before `limit`.
     #[inline(never)]
     pub(crate) fn run_before(&self, limit: u64) {
-        self.st().batch = true;
+        let st = self.st();
+        st.batch = true;
+        st.settle = true;
         while self.step_before(limit) {}
-        self.st().batch = false;
+        let st = self.st();
+        st.batch = false;
+        st.settle = false;
+        // Every entry before `limit` is done, so an operation settled at once
+        // (at a time before `limit`) counts as processed from here on.
+        st.queue.bump();
     }
 
     /// Process one entry, as `step` does: one entry per call, nothing in place.
@@ -823,6 +840,55 @@ impl Inner {
             outside_process();
         }
         pid
+    }
+
+    /// Settle an operation served at once without an event, if its event
+    /// would change nothing anyone can see: inside `run` or `run_until`, with
+    /// nothing queued at the current time (its entry would come next) and
+    /// no earlier operation settled this way still before the next pop (so
+    /// at most one is, and `settle_late` can put it in front). Returns the
+    /// queue position to keep in the operation's handle.
+    #[inline(always)]
+    pub(crate) fn settle_now(&self) -> Option<u64> {
+        let st = self.st();
+        if !st.settle {
+            return None;
+        }
+        let pos = st.queue.position();
+        if pos == st.settled_at || !st.queue.now_empty(st.now_key) {
+            return None;
+        }
+        st.settled_at = pos;
+        Some(pos)
+    }
+
+    /// Whether an operation settled at queue position `pos` counts as
+    /// processed: something was popped since (its entry would have come
+    /// first), or the run that settled it ended.
+    #[inline]
+    pub(crate) fn settled_processed(&self, pos: u64) -> bool {
+        self.st().queue.position() != pos
+    }
+
+    /// Give an operation settled at `pos` the event it went without: slot
+    /// `ev`, just made, with its value stored. Processed if `pos` is passed,
+    /// else triggered with its entry in front of the queue, where it would be.
+    #[cold]
+    pub(crate) fn settle_late(&self, ev: u32, pos: u64) {
+        let processed = self.settled_processed(pos);
+        let st = self.st();
+        let stamp = st.stamp;
+        let s = st.ev(ev);
+        s.ok = true;
+        if processed {
+            s.state = EvState::Processed;
+            s.stamp = stamp;
+        } else {
+            s.state = EvState::Triggered;
+            s.refs += 1;
+            let key = st.now_key;
+            st.queue.push_front_now(Entry { key, target: FIRE << KIND_SHIFT | ev, token: 0 });
+        }
     }
 
     /// Make the current process wait for event `ev`. Returns true if the

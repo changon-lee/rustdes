@@ -520,3 +520,105 @@ fn container_amounts_and_bounds_are_checked() {
         assert!(!panic_message(|| drop(Container::new(&sim, capacity, init))).is_empty());
     }
 }
+
+// --- Operations served at once inside a run ---------------------------------
+//
+// Inside `run`, an operation served at once with nothing else queued at that
+// time may go without an event until something needs one. These scenarios
+// look at such operations every way a user can; stepping (which never skips
+// an event) must see exactly the same.
+
+fn served_at_once_scenario(sim: &Sim) -> (Log<String>, std::rc::Rc<std::cell::RefCell<Vec<dse::store::Put<i32>>>>) {
+    let log = Log::new();
+    let kept = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let store = Store::unbounded(sim);
+    let tank = Container::new(sim, 10.0, 5.0);
+    // A put looked at before its wait, then raced against an event queued after it.
+    let (s, st, l) = (sim.clone(), store.clone(), log.clone());
+    sim.process(async move {
+        s.wait(1.0).await?;
+        let p = st.put(1);
+        l.push(format!("put: triggered {} processed {}", p.triggered(), p.processed()));
+        let e = s.event::<()>();
+        e.succeed(());
+        let (a, b) = s.any_of((&p, &e)).await?;
+        l.push(format!("race at {}: put {:?} event {:?}", s.now(), a, b));
+        l.push(format!("put processed {} event processed {}", p.processed(), e.processed()));
+        Ok(())
+    });
+    // A get that is processed by the time a condition first looks at it.
+    let (s, st, l) = (sim.clone(), store.clone(), log.clone());
+    sim.process(async move {
+        s.wait(2.0).await?;
+        st.put(7).await?;
+        s.wait(1.0).await?;
+        let g = st.get();
+        l.push(format!("get: triggered {} processed {}", g.triggered(), g.processed()));
+        s.wait(1.0).await?;
+        l.push(format!("get later: processed {}", g.processed()));
+        let (a, b) = s.any_of((&g, s.timeout(5.0))).await?;
+        l.push(format!("late race at {}: get {:?} timeout {:?}", s.now(), a, b));
+        Ok(())
+    });
+    // Container operations, raced the same way, and one awaited after a wait.
+    let (s, c, l) = (sim.clone(), tank.clone(), log.clone());
+    sim.process(async move {
+        s.wait(5.0).await?;
+        let g = c.get(2.0);
+        let p = c.put(1.0);
+        let e = s.event::<()>();
+        e.succeed(());
+        let (a, b, d) = s.all_of((&p, &e, &g)).await?;
+        l.push(format!("tank race at {}: {:?} {:?} {:?} level {}", s.now(), a, b, d, c.level()));
+        s.wait(1.0).await?;
+        let g = c.get(1.0);
+        s.wait(1.0).await?;
+        l.push(format!("tank get: processed {} got {} at {}", g.processed(), g.await?, s.now()));
+        Ok(())
+    });
+    // A put dropped unawaited, and one kept unawaited as the last act of the run.
+    let (s, st, k) = (sim.clone(), store.clone(), kept.clone());
+    sim.process(async move {
+        s.wait(8.0).await?;
+        drop(st.put(9));
+        s.wait(12.0).await?;
+        k.borrow_mut().push(st.put(10));
+        Ok(())
+    });
+    // Watch the store from another process between the steps of the first
+    // ones, at times when nothing else runs (so they can settle at once).
+    let (s, st, l) = (sim.clone(), store.clone(), log.clone());
+    sim.process(async move {
+        s.wait(0.5).await?;
+        for _ in 0..12 {
+            l.push(format!("t={} store {:?}", s.now(), st.items()));
+            s.wait(1.0).await?;
+        }
+        Ok(())
+    });
+    (log, kept)
+}
+
+#[test]
+fn operations_served_at_once_look_the_same_run_or_stepped() {
+    let run = Sim::new();
+    let (run_log, run_kept) = served_at_once_scenario(&run);
+    run.run();
+    let stepped = Sim::new();
+    let (step_log, step_kept) = served_at_once_scenario(&stepped);
+    while stepped.step() {}
+    assert_eq!(run_log.get(), step_log.get());
+    let log = run_log.get();
+    assert!(log.contains(&"put: triggered true processed false".to_string()), "{log:?}");
+    assert!(log.contains(&"race at 1: put Some(()) event None".to_string()), "{log:?}");
+    assert!(log.contains(&"get: triggered true processed false".to_string()), "{log:?}");
+    assert!(log.contains(&"get later: processed true".to_string()), "{log:?}");
+    assert!(log.contains(&"late race at 4: get Some(1) timeout None".to_string()), "{log:?}");
+    assert!(log.contains(&"tank get: processed true got 1 at 7".to_string()), "{log:?}");
+    for (sim, kept) in [(&run, run_kept), (&stepped, step_kept)] {
+        let put = kept.borrow_mut().pop().unwrap();
+        assert!(put.triggered() && put.processed());
+        sim.run_until_event(&put).unwrap();
+        assert!(put.processed());
+    }
+}

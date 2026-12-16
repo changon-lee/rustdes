@@ -520,3 +520,45 @@ They read as code placement; kept for handoff, the furthest from the bar.
 
 Not kept: an intrusive free list for the task pool and process slots
 (neutral to +1.4% on bank, jobs, store, tank).
+
+### Settle an operation served at once without an event (kept)
+
+A store or container put or get served at once still made an event, stored
+its value, queued its processing at the current time and freed it after.
+When nothing else is queued at that time, that processing comes next and
+changes nothing anyone can see, so inside `run` and `run_until` (never in
+`step` or `run_until_event`, which stop between entries) the operation now
+settles with no event: its handle says `SETTLED`, keeps the queue position
+it was made at, and (a get) its item. Awaiting it returns at once.
+
+What a user can still see is kept exact. `processed()` is true once the
+queue moved past that position (it grows with every pop; a b0 restart or a
+run's end bumps it). A condition or `run_until_event` that needs the event
+makes it then: processed if the position is passed, else triggered with
+its entry put in front of the queue, where it would have been. At most one
+operation settles per position, so it is always the only one in front.
+The other queues (features) never settle.
+
+Measured bound before building it: a hack that skipped the event for both
+puts and gets, ignoring the cases above, took store 2.413 to 2.107 ms
+(-12.7%).
+
+```text
+workload    before  after   delta     z
+clock        5.071  5.212   +2.8%  +2.0   rerun: 5.068 5.074 +0.1%
+handoff      6.187  6.308   +2.0%  +1.6   rerun: 6.242 6.379 +2.2%
+conditions  12.103 12.064   -0.3%  +0.6
+interrupts   6.540  6.723   +2.8%  +1.1   rerun: 6.695 6.773 +1.2%
+bank         3.063  3.131   +2.2%  +1.7   rerun: 3.117 3.139 +0.7%
+jobs         3.012  2.987   -0.8%  -0.8
+store        2.398  2.196   -8.4%  -3.8
+tank         2.361  2.124  -10.1%  -3.0
+```
+
+New test: a scenario that looks at settled operations every way a user can
+(before the wait, raced in conditions before and after the position passes,
+dropped, kept past the run's end, run_until_event) gives the same log run
+and stepped. Pushing the late entry at the back instead of the front, or
+never counting a settled operation processed, fails it.
+New lever: `bench/check.py [NAME]` checks a build's results on all eight
+workloads against SimPy's (as the last compare.py printed them) in seconds.

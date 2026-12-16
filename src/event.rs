@@ -27,6 +27,13 @@ pub trait Waitable: sealed::Sealed {
     /// Read the value of a processed, successful event.
     #[doc(hidden)]
     fn output(&self) -> Self::Output;
+    /// Whether it is an operation that settled at once, with no event:
+    /// awaiting it returns its output without a wait.
+    #[doc(hidden)]
+    #[inline(always)]
+    fn settled(&self) -> bool {
+        false
+    }
 }
 
 impl<W: Waitable + ?Sized> sealed::Sealed for &W {}
@@ -44,6 +51,10 @@ impl<W: Waitable + ?Sized> Waitable for &W {
     #[inline]
     fn output(&self) -> W::Output {
         (**self).output()
+    }
+    #[inline(always)]
+    fn settled(&self) -> bool {
+        (**self).settled()
     }
 }
 
@@ -67,6 +78,9 @@ impl<W: Waitable + Unpin> Future for Wait<W> {
     #[inline(always)]
     fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = &mut *self;
+        if !this.registered && this.w.settled() {
+            return Poll::Ready(Ok(this.w.output()));
+        }
         let inner = this.w.engine();
         if !this.registered {
             this.registered = true;
@@ -116,6 +130,30 @@ macro_rules! lifecycle {
     };
 }
 pub(crate) use lifecycle;
+
+/// `lifecycle!` for an operation's handle, whose `ev` cell may say it
+/// settled at once (at queue position `pos`).
+macro_rules! op_lifecycle {
+    ($($eng:ident).+) => {
+        /// Whether it has been triggered (it has an outcome, maybe not yet processed).
+        pub fn triggered(&self) -> bool {
+            let ev = self.ev.get();
+            ev == $crate::engine::SETTLED
+                || matches!(self.$($eng).+.state(ev), $crate::engine::EvState::Triggered | $crate::engine::EvState::Processed)
+        }
+
+        /// Whether it has been processed (its waiters were woken).
+        pub fn processed(&self) -> bool {
+            let ev = self.ev.get();
+            if ev == $crate::engine::SETTLED {
+                self.$($eng).+.settled_processed(self.pos)
+            } else {
+                self.$($eng).+.state(ev) == $crate::engine::EvState::Processed
+            }
+        }
+    };
+}
+pub(crate) use op_lifecycle;
 
 // --- Event --------------------------------------------------------------------
 

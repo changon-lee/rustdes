@@ -1,12 +1,12 @@
 //! Container: an amount between 0 and a capacity, put and taken by processes.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 
 use crate::Sim;
-use crate::engine::{EvKind, EvState, Inner};
-use crate::event::{Waitable, into_future, lifecycle, sealed};
+use crate::engine::{EvKind, EvState, Inner, SETTLED};
+use crate::event::{Waitable, into_future, op_lifecycle, sealed};
 
 struct Op {
     ev: u32,
@@ -98,29 +98,41 @@ struct Shared {
 }
 
 impl Shared {
-    fn op(&self, amount: f64, get: bool) -> u32 {
+    /// Make a put or get: its event, or `SETTLED` and the queue position.
+    fn op(&self, amount: f64, get: bool) -> (u32, u64) {
         let mut c = self.core.borrow_mut();
         let c = &mut *c;
         assert!(amount > 0.0, "dse: an amount must be > 0, got {amount}");
         assert!(amount <= c.capacity, "dse: amount {amount} exceeds the capacity {}", c.capacity);
-        let ev = self.inner.alloc_event(EvKind::Op, 1);
-        let epoch = self.inner.st().ev(ev).epoch;
         let (side, fits) = if get {
             (&mut c.gets, amount <= c.level)
         } else {
             (&mut c.puts, c.level + amount <= c.capacity)
         };
-        if side.ops.is_empty() && fits {
-            // Served at once, exactly as serve() would take it from the queue.
-            c.level += if get { -amount } else { amount };
-            self.inner.trigger(ev, true);
-        } else {
-            side.push(Op { ev, epoch, amount }, &self.inner);
-        }
+        // Served at once, exactly as serve() would take it from the queue.
+        let at_once = side.ops.is_empty() && fits;
+        let settled = if at_once { self.inner.settle_now() } else { None };
+        let r = match settled {
+            Some(pos) => {
+                c.level += if get { -amount } else { amount };
+                (SETTLED, pos)
+            }
+            None => {
+                let ev = self.inner.alloc_event(EvKind::Op, 1);
+                if at_once {
+                    c.level += if get { -amount } else { amount };
+                    self.inner.trigger(ev, true);
+                } else {
+                    let epoch = self.inner.st().ev(ev).epoch;
+                    side.push(Op { ev, epoch, amount }, &self.inner);
+                }
+                (ev, 0)
+            }
+        };
         if c.waiting() {
             c.serve(&self.inner);
         }
-        ev
+        r
     }
 
     /// Withdraw op `ev` if it still waits, then release the handle's reference.
@@ -170,7 +182,8 @@ impl Container {
     /// Unless `0 < amount <= capacity`.
     #[inline]
     pub fn put(&self, amount: f64) -> Put {
-        Put { ev: self.0.op(amount, false), sh: self.0.clone() }
+        let (ev, pos) = self.0.op(amount, false);
+        Put { sh: self.0.clone(), ev: Cell::new(ev), pos }
     }
 
     /// A get that triggers with `amount` once it was taken.
@@ -179,7 +192,8 @@ impl Container {
     /// Unless `0 < amount <= capacity`.
     #[inline]
     pub fn get(&self, amount: f64) -> Get {
-        Get { ev: self.0.op(amount, true), sh: self.0.clone(), amount }
+        let (ev, pos) = self.0.op(amount, true);
+        Get { sh: self.0.clone(), ev: Cell::new(ev), pos, amount }
     }
 
     pub fn level(&self) -> f64 {
@@ -195,14 +209,19 @@ impl Container {
 #[must_use = "dropping a waiting put withdraws it"]
 pub struct Put {
     sh: Rc<Shared>,
-    ev: u32,
+    /// Its event, or `SETTLED` (served at once with no event, at queue
+    /// position `pos`) until something needs an event and makes one.
+    ev: Cell<u32>,
+    pos: u64,
 }
 
 /// A get from a container. Dropping it while it waits withdraws it, as does `cancel`.
 #[must_use = "dropping a waiting get withdraws it"]
 pub struct Get {
     sh: Rc<Shared>,
-    ev: u32,
+    /// As `Put::ev`.
+    ev: Cell<u32>,
+    pos: u64,
     amount: f64,
 }
 
@@ -210,27 +229,55 @@ impl Put {
     /// Withdraw the put if it still waits. Does nothing once it was served.
     pub fn cancel(self) {}
 
-    lifecycle!(sh.inner; ev);
+    op_lifecycle!(sh.inner);
+
+    /// The event of an operation that settled at once, made when first needed.
+    #[cold]
+    #[inline(never)]
+    fn late_slot(&self) -> u32 {
+        let inner = &self.sh.inner;
+        let ev = inner.alloc_event(EvKind::Op, 1);
+        inner.settle_late(ev, self.pos);
+        self.ev.set(ev);
+        ev
+    }
 }
 
 impl Get {
     /// Withdraw the get if it still waits. Does nothing once it was served.
     pub fn cancel(self) {}
 
-    lifecycle!(sh.inner; ev);
+    op_lifecycle!(sh.inner);
+
+    /// The event of an operation that settled at once, made when first needed.
+    #[cold]
+    #[inline(never)]
+    fn late_slot(&self) -> u32 {
+        let inner = &self.sh.inner;
+        let ev = inner.alloc_event(EvKind::Op, 1);
+        inner.settle_late(ev, self.pos);
+        self.ev.set(ev);
+        ev
+    }
 }
 
 impl Drop for Put {
     #[inline]
     fn drop(&mut self) {
-        self.sh.drop_op(self.ev, false);
+        let ev = self.ev.get();
+        if ev != SETTLED {
+            self.sh.drop_op(ev, false);
+        }
     }
 }
 
 impl Drop for Get {
     #[inline]
     fn drop(&mut self) {
-        self.sh.drop_op(self.ev, true);
+        let ev = self.ev.get();
+        if ev != SETTLED {
+            self.sh.drop_op(ev, true);
+        }
     }
 }
 
@@ -245,7 +292,12 @@ impl Waitable for Put {
     }
     #[inline]
     fn slot(&self) -> u32 {
-        self.ev
+        let ev = self.ev.get();
+        if ev != SETTLED { ev } else { self.late_slot() }
+    }
+    #[inline(always)]
+    fn settled(&self) -> bool {
+        self.ev.get() == SETTLED
     }
     #[inline]
     fn output(&self) {}
@@ -259,7 +311,12 @@ impl Waitable for Get {
     }
     #[inline]
     fn slot(&self) -> u32 {
-        self.ev
+        let ev = self.ev.get();
+        if ev != SETTLED { ev } else { self.late_slot() }
+    }
+    #[inline(always)]
+    fn settled(&self) -> bool {
+        self.ev.get() == SETTLED
     }
     #[inline]
     fn output(&self) -> f64 {
