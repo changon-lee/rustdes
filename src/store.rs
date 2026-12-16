@@ -198,7 +198,7 @@ impl<T: 'static> Shared<T> {
 
     fn put(self: &Rc<Self>, item: T, priority: f64) -> Put<T> {
         assert!(!priority.is_nan(), "dse: a priority must not be nan");
-        let ev = self.inner.alloc_event(EvKind::Plain, 1);
+        let ev = self.inner.alloc_event(EvKind::Op, 1);
         let epoch = self.inner.st().ev(ev).epoch;
         let mut c = self.core.borrow_mut();
         if c.dead_puts >= 32 && c.dead_puts * 2 >= c.puts.len() {
@@ -222,7 +222,7 @@ impl<T: 'static> Shared<T> {
     }
 
     fn get(self: &Rc<Self>, filter: Option<Filter<T>>) -> Get<T> {
-        let ev = self.inner.alloc_event(EvKind::Plain, 1);
+        let ev = self.inner.alloc_event(EvKind::Op, 1);
         let epoch = self.inner.st().ev(ev).epoch;
         let mut c = self.core.borrow_mut();
         if c.dead_gets >= 32 && c.dead_gets * 2 >= c.gets.len() {
@@ -251,6 +251,7 @@ impl<T: 'static> Shared<T> {
         if self.inner.state(ev) == EvState::Pending {
             return self.withdraw(ev, get);
         }
+        // An operation's slot holds no engine count to give back.
         self.inner.release_handle(ev);
     }
 
@@ -470,7 +471,7 @@ impl<T: 'static> sealed::Sealed for Get<T> {}
 impl<T: 'static> Waitable for Put<T> {
     type Output = ();
     #[inline]
-    fn engine(&self) -> &Rc<Inner> {
+    fn engine(&self) -> &Inner {
         &self.sh.inner
     }
     #[inline]
@@ -484,7 +485,7 @@ impl<T: 'static> Waitable for Put<T> {
 impl<T: 'static> Waitable for Get<T> {
     type Output = T;
     #[inline]
-    fn engine(&self) -> &Rc<Inner> {
+    fn engine(&self) -> &Inner {
         &self.sh.inner
     }
     #[inline]

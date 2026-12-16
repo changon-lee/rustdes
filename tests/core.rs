@@ -582,3 +582,28 @@ fn running_from_inside_a_process_panics() {
     });
     assert!(panic_message(|| sim.run()).contains("inside a process"));
 }
+
+#[test]
+fn handles_outlive_their_simulation_and_drop_its_values_last() {
+    let token = Rc::new(());
+    let sim = Sim::new();
+    let ev = sim.event::<Rc<()>>();
+    let t = sim.timeout_with(1.0, 5u64);
+    let p = sim.process(async { Ok(3u64) });
+    let both = sim.all_of((ev.clone(), t.clone()));
+    ev.succeed(token.clone());
+    sim.run();
+    drop(sim);
+    assert!(both.processed());
+    assert_eq!(t.value().unwrap().unwrap(), 5);
+    assert_eq!(p.value().unwrap().unwrap(), 3);
+    let ev2 = ev.clone();
+    drop(ev);
+    assert!(ev2.processed());
+    drop((t, p));
+    drop(both); // its clone of the event goes, ev2 keeps the slot
+    assert_eq!(Rc::strong_count(&token), 2);
+    assert_eq!(ev2.value().unwrap().unwrap(), token);
+    drop(ev2);
+    assert_eq!(Rc::strong_count(&token), 1);
+}

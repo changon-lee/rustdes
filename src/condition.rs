@@ -1,8 +1,7 @@
 //! `any_of` and `all_of`: one event over several.
 
-use std::rc::Rc;
 
-use crate::engine::{EvKind, EvState, Inner};
+use crate::engine::{Eng, EvKind, EvState, Inner};
 use crate::error::Error;
 use crate::event::{Waitable, into_future, lifecycle, sealed};
 
@@ -20,7 +19,7 @@ pub trait EventSet: set_sealed::Sealed {
     /// `all_of`'s value: every element's value.
     type AllOutput;
     #[doc(hidden)]
-    fn each<Visit: FnMut(&Rc<Inner>, u32)>(&self, f: Visit);
+    fn each<Visit: FnMut(&Inner, u32)>(&self, f: Visit);
     #[doc(hidden)]
     fn read_any(&self, snap: u64) -> Self::AnyOutput;
     #[doc(hidden)]
@@ -41,7 +40,7 @@ macro_rules! tuple_set {
             type AnyOutput = ($(Option<$W::Output>,)+);
             type AllOutput = ($($W::Output,)+);
             #[inline]
-            fn each<Visit: FnMut(&Rc<Inner>, u32)>(&self, mut f: Visit) {
+            fn each<Visit: FnMut(&Inner, u32)>(&self, mut f: Visit) {
                 $(f(self.$i.engine(), self.$i.slot());)+
             }
             fn read_any(&self, snap: u64) -> Self::AnyOutput {
@@ -68,7 +67,7 @@ impl<W: Waitable> set_sealed::Sealed for Vec<W> {}
 impl<W: Waitable> EventSet for Vec<W> {
     type AnyOutput = Vec<Option<W::Output>>;
     type AllOutput = Vec<W::Output>;
-    fn each<Visit: FnMut(&Rc<Inner>, u32)>(&self, mut f: Visit) {
+    fn each<Visit: FnMut(&Inner, u32)>(&self, mut f: Visit) {
         for w in self {
             f(w.engine(), w.slot());
         }
@@ -85,11 +84,11 @@ impl<W: Waitable> EventSet for Vec<W> {
 /// decided, else register it on the children still to come. The usual case,
 /// no child processed yet, registers on every child; the rest is out of line.
 #[inline]
-pub(crate) fn new_condition<S: EventSet>(inner: &Rc<Inner>, set: &S, all: bool) -> u32 {
+pub(crate) fn new_condition<S: EventSet>(inner: &Inner, set: &S, all: bool) -> u32 {
     let ev = inner.alloc_event(if all { EvKind::AllOf } else { EvKind::AnyOf }, 1);
     let (mut count, mut processed) = (0u32, false);
     set.each(|eng, child| {
-        if !Rc::ptr_eq(eng, inner) {
+        if !std::ptr::eq(eng, inner) {
             foreign_event();
         }
         count += 1;
@@ -112,7 +111,7 @@ fn foreign_event() -> ! {
 
 /// `new_condition` when a child was already processed, or there is none.
 #[inline(never)]
-fn decide_condition<S: EventSet>(inner: &Rc<Inner>, set: &S, all: bool, ev: u32) {
+fn decide_condition<S: EventSet>(inner: &Inner, set: &S, all: bool, ev: u32) {
     let (mut count, mut done) = (0u32, 0u32);
     let mut failed: Option<Error> = None;
     set.each(|_, child| {
@@ -144,7 +143,7 @@ fn decide_condition<S: EventSet>(inner: &Rc<Inner>, set: &S, all: bool, ev: u32)
 /// processed by then. Fails when one of its events fails first. An empty set
 /// succeeds at once.
 pub struct AnyOf<S: EventSet> {
-    pub(crate) inner: Rc<Inner>,
+    pub(crate) inner: Eng,
     pub(crate) ev: u32,
     pub(crate) set: S,
 }
@@ -152,7 +151,7 @@ pub struct AnyOf<S: EventSet> {
 /// Succeeds when all of its events succeeded, with all their values. Fails when
 /// one of its events fails.
 pub struct AllOf<S: EventSet> {
-    pub(crate) inner: Rc<Inner>,
+    pub(crate) inner: Eng,
     pub(crate) ev: u32,
     pub(crate) set: S,
 }
@@ -171,7 +170,7 @@ macro_rules! condition {
         impl<S: EventSet> Drop for $name<S> {
             #[inline]
             fn drop(&mut self) {
-                self.inner.release_handle(self.ev);
+                self.inner.drop_handle(self.ev);
             }
         }
 
@@ -180,7 +179,7 @@ macro_rules! condition {
         impl<S: EventSet> Waitable for $name<S> {
             type Output = S::$out;
             #[inline]
-            fn engine(&self) -> &Rc<Inner> {
+            fn engine(&self) -> &Inner {
                 &self.inner
             }
             #[inline]

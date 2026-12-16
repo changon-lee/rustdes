@@ -30,7 +30,7 @@ pub use event::{Event, Process, Sleep, Wait, Waitable};
 pub use resource::{PreemptiveResource, PriorityResource, Request, Resource};
 pub use store::{FilterStore, PriorityStore, Store};
 
-use engine::{EvState, Inner};
+use engine::{Eng, EvState, Inner};
 
 /// The README's examples, run by `cargo test` as doctests.
 #[cfg(doctest)]
@@ -85,7 +85,7 @@ impl Sim {
     /// # Panics
     /// If `time` is nan.
     pub fn starting_at(time: f64) -> Sim {
-        Sim { inner: Rc::new(Inner::new(time)), owner: true }
+        Sim { inner: Inner::new_rc(time), owner: true }
     }
 
     /// The current simulated time.
@@ -139,7 +139,7 @@ impl Sim {
     /// and as `run` does.
     pub fn run_until_event<W: Waitable>(&self, event: &W) -> Result<W::Output, Error> {
         self.inner.assert_outside_process();
-        assert!(Rc::ptr_eq(event.engine(), &self.inner), "dse: the event belongs to another simulation");
+        assert!(std::ptr::eq(event.engine(), &*self.inner), "dse: the event belongs to another simulation");
         // run_until_event is the event's waiter: its failure is returned, not a panic.
         self.inner.st().ev(event.slot()).defused = true;
         while self.inner.state(event.slot()) != EvState::Processed {
@@ -161,7 +161,7 @@ impl Sim {
         F: Future<Output = Result<T, Error>> + 'static,
     {
         let (ev, id) = self.inner.spawn(future);
-        Process { inner: self.inner.clone(), ev, id, _t: PhantomData }
+        Process { inner: Eng::of(&self.inner), ev, id, _t: PhantomData }
     }
 
     /// The process being run, if any.
@@ -173,7 +173,7 @@ impl Sim {
     #[inline]
     pub fn event<T: 'static>(&self) -> Event<T> {
         let ev = self.inner.alloc_event(engine::EvKind::Plain, 1);
-        Event { inner: self.inner.clone(), ev, _t: PhantomData }
+        Event { inner: Eng::of(&self.inner), ev, _t: PhantomData }
     }
 
     /// An event that succeeds `delay` from now.
@@ -189,7 +189,7 @@ impl Sim {
     #[inline]
     pub fn timeout_with<T: 'static>(&self, delay: f64, value: T) -> Event<T> {
         let ev = self.inner.timeout(delay, value);
-        Event { inner: self.inner.clone(), ev, _t: PhantomData }
+        Event { inner: Eng::of(&self.inner), ev, _t: PhantomData }
     }
 
     /// Wait `delay` time units: the fastest wait, with no event behind it.
@@ -206,13 +206,13 @@ impl Sim {
     #[inline(always)]
     pub fn any_of<S: EventSet>(&self, set: S) -> AnyOf<S> {
         let ev = condition::new_condition(&self.inner, &set, false);
-        AnyOf { inner: self.inner.clone(), ev, set }
+        AnyOf { inner: Eng::of(&self.inner), ev, set }
     }
 
     /// An event that succeeds when every event of `set` succeeded.
     #[inline(always)]
     pub fn all_of<S: EventSet>(&self, set: S) -> AllOf<S> {
         let ev = condition::new_condition(&self.inner, &set, true);
-        AllOf { inner: self.inner.clone(), ev, set }
+        AllOf { inner: Eng::of(&self.inner), ev, set }
     }
 }

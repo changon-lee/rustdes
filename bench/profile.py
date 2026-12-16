@@ -56,7 +56,8 @@ def main():
     only, style = opt("--only", "clock"), opt("--style", "wait")
     reps, top, addr = int(opt("--reps", 30)), int(opt("--top", 25)), opt("--addr", None)
     annotate = opt("--annotate", None)
-    exe = compare.build_rust()
+    saved = opt("--exe", None)  # a build saved by ab.py --save NAME
+    exe = os.path.join(ROOT, "target", "ab", saved + ".exe") if saved else compare.build_rust()
     out = os.path.join(HERE, "data", "profile.txt")
     subprocess.run([exe, "--tables", tables.write(), "--only", only, "--style", style, "--reps", str(reps),
                     "--warmup", "2", "--profile", out], cwd=ROOT, check=True, capture_output=True)

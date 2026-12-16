@@ -247,7 +247,7 @@ impl Shared {
 
     fn add_request(&self, key: f64, preempt: bool) -> (u32, u32) {
         assert!(!key.is_nan(), "dse: a priority must not be nan");
-        let ev = self.inner.alloc_event(EvKind::Plain, 1);
+        let ev = self.inner.alloc_event(EvKind::Op, 1);
         let (owner_pid, owner_id) = self.inner.current_owner();
         let mut c = self.core.borrow_mut();
         c.requests += 1;
@@ -343,7 +343,7 @@ impl sealed::Sealed for Request {}
 impl Waitable for Request {
     type Output = ();
     #[inline]
-    fn engine(&self) -> &Rc<Inner> {
+    fn engine(&self) -> &Inner {
         &self.sh.inner
     }
     #[inline]

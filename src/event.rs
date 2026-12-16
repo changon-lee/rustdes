@@ -5,10 +5,9 @@ use std::fmt;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
-use std::rc::Rc;
 use std::task::{Context, Poll};
 
-use crate::engine::{EvState, Inner};
+use crate::engine::{Eng, EvState, Inner};
 use crate::error::{Error, Interrupt, ProcessId};
 
 pub(crate) mod sealed {
@@ -22,7 +21,7 @@ pub trait Waitable: sealed::Sealed {
     /// What a successful wait produces.
     type Output;
     #[doc(hidden)]
-    fn engine(&self) -> &Rc<Inner>;
+    fn engine(&self) -> &Inner;
     #[doc(hidden)]
     fn slot(&self) -> u32;
     /// Read the value of a processed, successful event.
@@ -35,7 +34,7 @@ impl<W: Waitable + ?Sized> sealed::Sealed for &W {}
 impl<W: Waitable + ?Sized> Waitable for &W {
     type Output = W::Output;
     #[inline]
-    fn engine(&self) -> &Rc<Inner> {
+    fn engine(&self) -> &Inner {
         (**self).engine()
     }
     #[inline]
@@ -124,7 +123,7 @@ pub(crate) use lifecycle;
 /// trigger it with `succeed` or `fail`; `Sim::timeout` makes one that succeeds
 /// by itself later. Clones are handles to the same event.
 pub struct Event<T> {
-    pub(crate) inner: Rc<Inner>,
+    pub(crate) inner: Eng,
     pub(crate) ev: u32,
     pub(crate) _t: PhantomData<fn() -> T>,
 }
@@ -172,14 +171,14 @@ impl<T> Clone for Event<T> {
     #[inline]
     fn clone(&self) -> Self {
         self.inner.retain(self.ev);
-        Event { inner: self.inner.clone(), ev: self.ev, _t: PhantomData }
+        Event { inner: self.inner, ev: self.ev, _t: PhantomData }
     }
 }
 
 impl<T> Drop for Event<T> {
     #[inline(always)]
     fn drop(&mut self) {
-        self.inner.release_handle(self.ev);
+        self.inner.drop_handle(self.ev);
     }
 }
 
@@ -188,7 +187,7 @@ impl<T> sealed::Sealed for Event<T> {}
 impl<T: Clone + 'static> Waitable for Event<T> {
     type Output = T;
     #[inline]
-    fn engine(&self) -> &Rc<Inner> {
+    fn engine(&self) -> &Inner {
         &self.inner
     }
     #[inline]
@@ -209,7 +208,7 @@ into_future!(impl[T: Clone + 'static] Event<T>);
 /// returned in `Ok`, or fails with the `Error` it returned. Clones are handles
 /// to the same process.
 pub struct Process<T> {
-    pub(crate) inner: Rc<Inner>,
+    pub(crate) inner: Eng,
     pub(crate) ev: u32,
     pub(crate) id: ProcessId,
     pub(crate) _t: PhantomData<fn() -> T>,
@@ -254,14 +253,14 @@ impl<T: 'static> Process<T> {
 impl<T> Clone for Process<T> {
     fn clone(&self) -> Self {
         self.inner.retain(self.ev);
-        Process { inner: self.inner.clone(), ev: self.ev, id: self.id, _t: PhantomData }
+        Process { inner: self.inner, ev: self.ev, id: self.id, _t: PhantomData }
     }
 }
 
 impl<T> Drop for Process<T> {
     #[inline]
     fn drop(&mut self) {
-        self.inner.release_handle(self.ev);
+        self.inner.drop_handle(self.ev);
     }
 }
 
@@ -270,7 +269,7 @@ impl<T> sealed::Sealed for Process<T> {}
 impl<T: Clone + 'static> Waitable for Process<T> {
     type Output = T;
     #[inline]
-    fn engine(&self) -> &Rc<Inner> {
+    fn engine(&self) -> &Inner {
         &self.inner
     }
     #[inline]

@@ -475,3 +475,48 @@ current time skipping its event entirely (correct only when awaited at
 once, as the store workload does) took store from 2.447 to 2.275 ms
 (-7.0%). That bounds what a cheaper served-at-once op could still win
 there for puts.
+
+### Event handles without an engine count (kept)
+
+Every `Event`, `Process`, `AnyOf` and `AllOf` held an `Rc<Inner>`, so each
+clone and drop of a handle also moved the engine's strong count. Now each
+live event slot holds one engine count, taken when the slot is made and
+given back when it is freed, and a handle holds a bare pointer (`Eng`): a
+handle to a live slot always points to a live engine. Operation slots
+(resource, store and container requests) take no count, since their
+handles hold the resource's `Rc`, which holds the engine. Micro
+`ev_clone_drop`: 3.10 ns to 2.65 ns. New test: handles outlive their
+simulation, and the last one frees the slot's value.
+
+First try, every slot counted (eng1, against flist):
+
+```text
+workload    before  after   delta     z
+handoff      6.517  6.258   -4.0%  -2.8
+conditions  12.112 11.945   -1.4%  -1.6
+interrupts   6.815  6.860   +0.7%  +1.1
+bank         3.137  3.210   +2.4%  +2.6
+jobs         2.966  3.027   +2.0%  +2.6
+```
+
+Kept, operation slots uncounted (eng2, against flist, two runs):
+
+```text
+workload    before  after   delta     z
+clock        5.095  5.058   -0.7%  -0.7
+handoff      6.454  6.181   -4.2%  -3.9
+conditions  12.125 12.124   -0.0%  -0.6
+interrupts   6.623  6.687   +1.0%  +0.8
+bank         3.122  3.088   -1.1%  -1.0
+jobs         2.958  3.030   +2.5%  +2.3
+store        2.339  2.415   +3.2%  +3.0
+tank         2.391  2.381   -0.4%  -0.4
+```
+
+The store and jobs rises are not in the work: store's operations now skip
+an engine count inc and dec, and its profile is the same function by
+function (free_event_outlined compiles to the same path plus one compare).
+They read as code placement; kept for handoff, the furthest from the bar.
+
+Not kept: an intrusive free list for the task pool and process slots
+(neutral to +1.4% on bank, jobs, store, tank).

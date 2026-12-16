@@ -103,7 +103,7 @@ impl Shared {
         let c = &mut *c;
         assert!(amount > 0.0, "dse: an amount must be > 0, got {amount}");
         assert!(amount <= c.capacity, "dse: amount {amount} exceeds the capacity {}", c.capacity);
-        let ev = self.inner.alloc_event(EvKind::Plain, 1);
+        let ev = self.inner.alloc_event(EvKind::Op, 1);
         let epoch = self.inner.st().ev(ev).epoch;
         let (side, fits) = if get {
             (&mut c.gets, amount <= c.level)
@@ -129,6 +129,7 @@ impl Shared {
         if self.inner.state(ev) == EvState::Pending {
             return self.withdraw(ev, get);
         }
+        // An operation's slot holds no engine count to give back.
         self.inner.release_handle(ev);
     }
 
@@ -239,7 +240,7 @@ impl sealed::Sealed for Get {}
 impl Waitable for Put {
     type Output = ();
     #[inline]
-    fn engine(&self) -> &Rc<Inner> {
+    fn engine(&self) -> &Inner {
         &self.sh.inner
     }
     #[inline]
@@ -253,7 +254,7 @@ impl Waitable for Put {
 impl Waitable for Get {
     type Output = f64;
     #[inline]
-    fn engine(&self) -> &Rc<Inner> {
+    fn engine(&self) -> &Inner {
         &self.sh.inner
     }
     #[inline]
