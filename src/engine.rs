@@ -595,8 +595,25 @@ impl Inner {
         }
     }
 
+    /// Free a slot: the plain case inline (no drop glue, no overflow list),
+    /// the rest out of line. The out-of-line path moves the value out to a
+    /// guard on the stack, which costs a store-forwarding stall.
     #[inline(always)]
     fn free_event(&self, ev: u32) {
+        let st = self.st();
+        let s = st.ev(ev);
+        if s.value.needs_drop() || s.more != NONE {
+            return self.free_event_slow(ev);
+        }
+        s.value.forget_plain();
+        s.state = EvState::Free;
+        s.epoch = s.epoch.wrapping_add(1);
+        s.waiter = NO_WAITER;
+        st.free_events.push(ev);
+    }
+
+    #[inline(never)]
+    fn free_event_slow(&self, ev: u32) {
         let st = self.st();
         let s = st.ev(ev);
         s.state = EvState::Free;

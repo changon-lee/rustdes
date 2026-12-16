@@ -75,6 +75,19 @@ impl ValueBox {
         unsafe { if inline::<T>() { p.cast::<T>().read() } else { *p.cast::<Box<T>>().read() } }
     }
 
+    /// Whether emptying the box must run a drop function.
+    #[inline(always)]
+    pub fn needs_drop(&self) -> bool {
+        self.tag > PLAIN_TAG
+    }
+
+    /// Empty a box whose value (if any) has no drop glue.
+    #[inline(always)]
+    pub fn forget_plain(&mut self) {
+        debug_assert!(!self.needs_drop());
+        self.tag = EMPTY_TAG;
+    }
+
     /// Empty the box, returning a guard that drops the old value when dropped
     /// (the drop may run user code, so callers drop it once they hold no
     /// borrow of the engine). Returns None when nothing needs dropping.

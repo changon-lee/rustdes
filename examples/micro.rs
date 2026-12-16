@@ -127,9 +127,97 @@ fn scattered(n: usize) -> u64 {
     (each * n) as u64
 }
 
+/// A stand-in engine with nothing but a FIFO of process indices and a
+/// vtable poll per wake: the floor under `now_ping`'s cost per resume.
+mod bare {
+    use std::cell::{Cell, RefCell};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::rc::Rc;
+    use std::task::{Context, Poll, Waker};
+
+    pub struct Exec {
+        pub queue: RefCell<std::collections::VecDeque<u32>>,
+        pub current: Cell<u32>,
+    }
+
+    pub struct Yield<'a>(pub &'a Exec, pub bool);
+
+    impl Future for Yield<'_> {
+        type Output = ();
+        fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+            if self.1 {
+                return Poll::Ready(());
+            }
+            self.1 = true;
+            let ex = self.0;
+            ex.queue.borrow_mut().push_back(ex.current.get());
+            Poll::Pending
+        }
+    }
+
+    pub fn run(n: u32, waits: u32) -> u64 {
+        let ex = Rc::new(Exec { queue: RefCell::new(Default::default()), current: Cell::new(0) });
+        let mut tasks: Vec<Pin<Box<dyn Future<Output = ()>>>> = Vec::new();
+        for i in 0..n {
+            let e = ex.clone();
+            tasks.push(Box::pin(async move {
+                for _ in 0..waits {
+                    Yield(&e, false).await;
+                }
+            }));
+            ex.queue.borrow_mut().push_back(i);
+        }
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut polls = 0u64;
+        loop {
+            let Some(i) = ex.queue.borrow_mut().pop_front() else { break };
+            ex.current.set(i);
+            let _ = tasks[i as usize].as_mut().poll(&mut cx);
+            polls += 1;
+        }
+        polls
+    }
+}
+
+/// An event made and dropped, outside any process.
+fn ev_alloc_free() -> u64 {
+    let sim = Sim::new();
+    for _ in 0..300_000 {
+        black_box(sim.event::<u64>());
+    }
+    300_000
+}
+
+/// An event handle cloned and the clone dropped.
+fn ev_clone_drop() -> u64 {
+    let sim = Sim::new();
+    let e = sim.event::<u64>();
+    for _ in 0..300_000 {
+        black_box(e.clone());
+    }
+    300_000
+}
+
+/// An event made, triggered and processed with no waiter (succeed + run).
+fn ev_succeed_fire() -> u64 {
+    let sim = Sim::new();
+    for k in 0..300_000u64 {
+        let e = sim.event::<u64>();
+        e.succeed(k);
+        drop(e);
+        sim.step();
+    }
+    300_000
+}
+
 type Probe = (&'static str, fn() -> u64);
 
-const PROBES: [Probe; 9] = [
+const PROBES: [Probe; 13] = [
+    ("ev_alloc_free", ev_alloc_free),
+    ("ev_clone_drop", ev_clone_drop),
+    ("ev_succeed_fire", ev_succeed_fire),
+    ("bare_ping", || bare::run(100, 3000)),
     ("now_ping", now_ping),
     ("event_ping", || event_ping(200)),
     ("event_ping20", || event_ping(20)),

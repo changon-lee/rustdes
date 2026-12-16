@@ -1,13 +1,16 @@
 """Flat profile of the Rust bench, from instruction-pointer samples.
 
     python bench/profile.py --only bank [--style wait] [--reps 30] [--top 25] [--addr FUNC]
+                            [--annotate FUNC]
 
 Runs the release bench with --profile (Windows only: a helper thread samples
 the main thread every ~20us), maps each sample to the function that contains
 it with llvm-nm (rustup component llvm-tools), and prints the share of samples
 per function. Inlined code counts toward the function it was inlined into.
 --addr FUNC also prints the hottest addresses inside functions matching FUNC,
-for reading next to `llvm-objdump -d`.
+for reading next to `llvm-objdump -d`. --annotate FUNC prints the
+disassembly of the first function matching FUNC with each instruction's
+share of all samples.
 """
 import bisect
 import collections
@@ -52,6 +55,7 @@ def symbols(exe):
 def main():
     only, style = opt("--only", "clock"), opt("--style", "wait")
     reps, top, addr = int(opt("--reps", 30)), int(opt("--top", 25)), opt("--addr", None)
+    annotate = opt("--annotate", None)
     exe = compare.build_rust()
     out = os.path.join(HERE, "data", "profile.txt")
     subprocess.run([exe, "--tables", tables.write(), "--only", only, "--style", style, "--reps", str(reps),
@@ -72,6 +76,37 @@ def main():
         print(f"{100 * n / total:6.2f}%  {name[:150]}")
     for (name, a), n in sorted(per_addr.items(), key=lambda kv: -kv[1])[:40]:
         print(f"{100 * n / total:6.2f}%  {a:x}  {name[:80]}")
+    if annotate:
+        print_annotated(exe, syms, rvas, annotate, total)
+
+
+def print_annotated(exe, syms, rvas, pattern, total):
+    """Disassemble the hottest function matching `pattern`, with sample shares."""
+    base = 0x140000000
+    starts = [a for a, _ in syms]
+    hits = collections.Counter()
+    for r in rvas:
+        i = bisect.bisect_right(starts, r) - 1
+        if i >= 0 and pattern in syms[i][1]:
+            hits[i] += 1
+    if not hits:
+        print(f"no samples in a function matching {pattern}")
+        return
+    i = hits.most_common(1)[0][0]
+    lo, hi = syms[i][0], syms[i + 1][0]
+    counts = collections.Counter(r for r in rvas if lo <= r < hi)
+    dis = subprocess.run([tool("llvm-objdump"), "-d", "--no-show-raw-insn", f"--start-address={lo + base:#x}",
+                          f"--stop-address={hi + base:#x}", exe], capture_output=True, text=True, check=True).stdout
+    print(f"\n{syms[i][1][:150]}: {100 * hits[i] / total:.2f}% of samples")
+    for line in dis.splitlines():
+        head, _, rest = line.partition(":")
+        try:
+            a = int(head.strip(), 16) - base
+        except ValueError:
+            continue
+        n = counts.get(a, 0)
+        share = f"{100 * n / total:5.2f}" if n else "     "
+        print(f"{share}  {a + base:x} {' '.join(rest.split())[:110]}")
 
 
 if __name__ == "__main__":

@@ -228,3 +228,28 @@ jobs         3.798  3.755   -1.1%  -1.2
 store        2.996  2.725   -9.0%  -3.2
 tank         3.230  2.920   -9.6%  -3.8
 ```
+
+### Free a plain event slot without moving its value to the stack (kept)
+
+`free_event` emptied the value box into an `Option<ValueBox>` guard, so a
+value with drop glue is dropped only after the slot is back on the free list
+(the drop may run user code). The guard was built on the stack with an 8-byte
+store and copied with 16-byte loads: a store-forwarding stall on every free,
+even for values with nothing to drop. The plain case (no drop glue, no
+overflow waiter list) now just clears the tag inline; the rest takes the old
+path out of line. Micro `ev_alloc_free` (make and drop an event): 10.5 ns to
+6.1 ns. `bench/stalls.py` (new) scans the bench binary for a wide stack load
+that covers a narrower recent store; after this change it finds two, both in
+cold code (`main`, `grow_events`).
+
+```text
+workload    before  after   delta     z
+clock        5.614  5.503   -2.0%  -2.4
+handoff      7.471  7.253   -2.9%  -1.8
+conditions  15.091 14.092   -6.6%  -3.7
+interrupts   7.299  7.429   +1.8%  +1.4
+bank         3.812  3.790   -0.6%  -0.7
+jobs         3.728  3.669   -1.6%  -1.4
+store        2.757  2.656   -3.7%  -3.3
+tank         2.924  2.865   -2.0%  -2.2
+```
