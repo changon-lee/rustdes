@@ -403,6 +403,40 @@ fn events_triggered_after_run_until_are_ordered_correctly() {
 }
 
 #[test]
+fn work_queued_at_the_time_run_until_stopped_at_keeps_call_order() {
+    // The clock moved past every popped entry: entries queued now are later
+    // than the queue's last key, and must still pop in the order queued.
+    let sim = Sim::new();
+    let seen = Log::new();
+    ticker(&sim, 10.0, &seen);
+    sim.run_until(5.0);
+    let ev = sim.event::<()>();
+    for name in [1.0, 2.0] {
+        let (s, l) = (sim.clone(), seen.clone());
+        sim.process(async move {
+            l.push(name + s.now());
+            Ok(())
+        });
+    }
+    let (e, l) = (ev.clone(), seen.clone());
+    sim.process(async move {
+        e.await?;
+        l.push(3.0 + 5.0);
+        Ok(())
+    });
+    ev.succeed(());
+    let (s, l) = (sim.clone(), seen.clone());
+    sim.process(async move {
+        l.push(4.0 + s.now());
+        Ok(())
+    });
+    sim.run_until(15.0);
+    // The waiter starts after the two processes; the event, triggered
+    // before the last process was started, fires before that start.
+    assert_eq!(seen.get(), [6.0, 7.0, 8.0, 9.0, 10.0]);
+}
+
+#[test]
 fn run_until_an_event_returns_its_outcome() {
     let sim = Sim::new();
     let seen = Log::new();

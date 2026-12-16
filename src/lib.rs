@@ -128,7 +128,7 @@ impl Sim {
         assert!(time >= self.now(), "dse: run_until({time}) is before now ({})", self.now());
         let limit = queue::key(time);
         self.inner.run_before(limit);
-        self.inner.st().now = time;
+        self.inner.set_now(time);
     }
 
     /// Run until `event` is processed, then return its outcome. A failure is

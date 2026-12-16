@@ -188,6 +188,8 @@ struct ProcSlot {
 
 pub(crate) struct State {
     pub now: f64,
+    /// `queue::key(now)`, kept with `now`.
+    now_key: u64,
     queue: Queue,
     procs: Vec<ProcSlot>,
     free_procs: Vec<u32>,
@@ -315,6 +317,7 @@ impl Inner {
         Inner {
             st: UnsafeCell::new(State {
                 now: start,
+                now_key: queue::key(start),
                 queue: Queue::new(queue::key(start)),
                 procs: Vec::new(),
                 free_procs: Vec::new(),
@@ -349,6 +352,7 @@ impl Inner {
         let st = self.st();
         let Some(e) = st.queue.pop_before(limit) else { return false };
         st.now = queue::time(e.key);
+        st.now_key = e.key;
         let idx = e.target & IDX_MASK;
         match e.target >> KIND_SHIFT {
             WAKE => {
@@ -396,6 +400,19 @@ impl Inner {
     #[inline(always)]
     fn push(st: &mut State, time: f64, kind: u32, idx: u32, token: u32) {
         st.queue.push(Entry { key: queue::key(time), target: kind << KIND_SHIFT | idx, token });
+    }
+
+    /// Push at the current time.
+    #[inline(always)]
+    fn push_now(st: &mut State, kind: u32, idx: u32, token: u32) {
+        st.queue.push_now(Entry { key: st.now_key, target: kind << KIND_SHIFT | idx, token });
+    }
+
+    /// Set the clock (outside the run loop).
+    pub(crate) fn set_now(&self, time: f64) {
+        let st = self.st();
+        st.now = time;
+        st.now_key = queue::key(time);
     }
 
     /// Poll process `pid` once. Only the run loop resumes, never a process, so
@@ -654,8 +671,7 @@ impl Inner {
         s.state = EvState::Triggered;
         s.ok = ok;
         s.refs += 1;
-        let now = st.now;
-        Self::push(st, now, FIRE, ev, 0);
+        Self::push_now(st, FIRE, ev, 0);
     }
 
     /// Store `v` and trigger.
@@ -732,8 +748,7 @@ impl Inner {
         match state {
             EvState::Processed => {
                 // Already processed: resume through the queue at the current time.
-                let now = st.now;
-                Self::push(st, now, WAKE, pid, token);
+                Self::push_now(st, WAKE, pid, token);
             }
             EvState::Triggered if st.batch && alone && st.queue.take_next_if(FIRE << KIND_SHIFT | ev) => {
                 st.stamp += 1;
@@ -809,8 +824,7 @@ impl Inner {
         p.started = false;
         let token = p.token;
         st.ev(ev).aux = pid;
-        let now = st.now;
-        Self::push(st, now, WAKE, pid, token);
+        Self::push_now(st, WAKE, pid, token);
         (ev, ProcessId(NonZeroU64::new(id).unwrap()))
     }
 
@@ -833,8 +847,7 @@ impl Inner {
             Err(e) => s.value.put(e),
         }
         s.state = EvState::Triggered;
-        let now = st.now;
-        Self::push(st, now, FIRE, ev, 0);
+        Self::push_now(st, FIRE, ev, 0);
     }
 
     pub(crate) fn active_process(&self) -> Option<ProcessId> {
@@ -878,8 +891,7 @@ impl Inner {
                 st.pending.len() as u32 - 1
             }
         };
-        let now = st.now;
-        Self::push(st, now, INTERRUPT, pid, slot);
+        Self::push_now(st, INTERRUPT, pid, slot);
     }
 
     /// Cancel the current wait of `pid`: queued wakes go stale and the awaited
@@ -941,8 +953,7 @@ impl Inner {
             s.value.put(Error::Interrupted(intr));
             s.ok = false;
             s.state = EvState::Triggered;
-            let now = st.now;
-            Self::push(st, now, FIRE, ev, 0);
+            Self::push_now(st, FIRE, ev, 0);
             unsafe { free_task(self, task) };
             return;
         }

@@ -123,6 +123,11 @@ impl Radix {
         self.file(e);
     }
 
+    #[inline(always)]
+    pub fn push_now(&mut self, e: Entry) {
+        self.push(e);
+    }
+
     /// Pop the first entry if its key is below `limit`.
     #[inline(always)]
     pub fn pop_before(&mut self, limit: u64) -> Option<Entry> {
@@ -276,6 +281,25 @@ impl Adaptive {
         } else {
             self.insert(e);
         }
+    }
+
+    /// Push an entry at the current time (its key is that of `now`). The
+    /// usual case, a key equal to `last`, appends to b0 in either mode; a
+    /// later key (the clock was moved past `last` by `run_until`) takes the
+    /// general path.
+    #[inline(always)]
+    pub fn push_now(&mut self, e: Entry) {
+        if e.key == self.last {
+            self.len += 1;
+            put(&mut self.b0, e);
+        } else {
+            self.push_later(e);
+        }
+    }
+
+    #[inline(never)]
+    fn push_later(&mut self, e: Entry) {
+        self.push(e);
     }
 
     #[inline(always)]
@@ -504,6 +528,11 @@ impl<const D: usize> DHeap<D> {
 
     pub fn len(&self) -> usize {
         self.heap.len() + self.ring.len()
+    }
+
+    #[inline(always)]
+    pub fn push_now(&mut self, e: Entry) {
+        self.push(e);
     }
 
     #[inline(always)]

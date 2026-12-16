@@ -342,3 +342,28 @@ jobs         3.207  3.248   +1.3%  +1.7
 store        2.462  2.454   -0.3%  -1.0
 tank         2.400  2.392   -0.3%  -0.2
 ```
+
+### Push at the current time without the general push (kept)
+
+Most pushes are at the current time: every trigger (succeed, a served op, a
+finished process), a process start, an interrupt. Each converted `now` to a
+key and went through the full push (mode check, then b0 or the run's
+insertion or a radix bucket), which kept the engine's `succeed` too big to
+inline well. The state now keeps `now_key` next to `now` (the popped key,
+or `key(time)` after `run_until`), and `push_now` appends to b0 when that
+key equals the queue's `last` (where the general push puts it in either
+mode); otherwise (the clock moved past `last` by `run_until`) it takes the
+general push out of line. A new test pins the order of work queued at the
+time `run_until` stopped at.
+
+```text
+workload    before  after   delta     z
+clock        5.609  5.584   -0.4%  -0.3
+handoff      6.951  6.531   -6.0%  -3.8
+conditions  13.725 13.349   -2.7%  -3.4
+interrupts   7.396  7.019   -5.1%  -2.9
+bank         3.298  3.355   +1.7%  +1.5
+jobs         3.257  3.207   -1.5%  -1.8
+store        2.443  2.403   -1.6%  -2.9
+tank         2.402  2.419   +0.7%  +1.4
+```
