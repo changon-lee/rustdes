@@ -92,6 +92,12 @@ impl<T: 'static> Core<T> {
         }
     }
 
+    /// Whether `serve` could move anything: an op waits on either side.
+    #[inline(always)]
+    fn waiting(&self) -> bool {
+        !self.puts.is_empty() || !self.gets.is_empty()
+    }
+
     fn first_put_live(&mut self, inner: &Inner) -> bool {
         while let Some(op) = self.puts.front() {
             if live(inner, op.ev, op.epoch) {
@@ -208,7 +214,9 @@ impl<T: 'static> Shared<T> {
         } else {
             c.puts.push_back(PutOp { ev, epoch, key, item });
         }
-        c.serve(&self.inner);
+        if c.waiting() {
+            c.serve(&self.inner);
+        }
         drop(c);
         Put { sh: self.clone(), ev }
     }
@@ -230,19 +238,29 @@ impl<T: 'static> Shared<T> {
         } else {
             c.gets.push_back(GetOp { ev, epoch, filter });
         }
-        c.serve(&self.inner);
+        if c.waiting() {
+            c.serve(&self.inner);
+        }
         drop(c);
         Get { sh: self.clone(), ev }
     }
 
     /// Withdraw op `ev` if it still waits, then release the handle's reference.
+    #[inline(always)]
     fn drop_op(&self, ev: u32, get: bool) {
         if self.inner.state(ev) == EvState::Pending {
-            self.inner.st().ev(ev).state = EvState::Cancelled;
-            let mut c = self.core.borrow_mut();
-            if get { c.dead_gets += 1 } else { c.dead_puts += 1 }
-            c.serve(&self.inner);
+            return self.withdraw(ev, get);
         }
+        self.inner.release(ev);
+    }
+
+    #[inline(never)]
+    fn withdraw(&self, ev: u32, get: bool) {
+        self.inner.st().ev(ev).state = EvState::Cancelled;
+        let mut c = self.core.borrow_mut();
+        if get { c.dead_gets += 1 } else { c.dead_puts += 1 }
+        c.serve(&self.inner);
+        drop(c);
         self.inner.release(ev);
     }
 

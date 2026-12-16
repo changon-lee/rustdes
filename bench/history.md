@@ -280,3 +280,19 @@ jobs         3.658  3.383   -7.5%  -3.8
 store        2.682  2.683   +0.0%  -0.5
 tank         2.879  2.702   -6.1%  -3.8
 ```
+
+### Skip serve when nothing waits; inline the drop of a served op (kept)
+
+A store or container op called `serve` after every put and get, and the
+drop of every op handle called out of line to find it already served. Now
+`serve` runs only if an op waits on either side (with both waitlists empty
+it did nothing), and the drop of a served op is inline: check the state,
+release the slot. Withdrawing a waiting op stays out of line.
+
+```text
+workload    before  after   delta     z
+bank         3.579  3.520   -1.7%  -1.9
+jobs         3.377  3.421   +1.3%  +0.8
+store        2.664  2.625   -1.4%  -1.4
+tank         2.688  2.559   -4.8%  -2.0
+```

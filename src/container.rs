@@ -62,6 +62,12 @@ struct Core {
 }
 
 impl Core {
+    /// Whether `serve` could move anything: an op waits on either side.
+    #[inline(always)]
+    fn waiting(&self) -> bool {
+        !self.puts.ops.is_empty() || !self.gets.ops.is_empty()
+    }
+
     /// Serve waiting puts and gets until neither side can move.
     fn serve(&mut self, inner: &Inner) {
         let mut took = true;
@@ -93,14 +99,12 @@ struct Shared {
 
 impl Shared {
     fn op(&self, amount: f64, get: bool) -> u32 {
-        let c = self.core.borrow();
-        assert!(amount > 0.0, "dse: an amount must be > 0, got {amount}");
-        assert!(amount <= c.capacity, "dse: amount {amount} exceeds the capacity {}", c.capacity);
-        drop(c);
-        let ev = self.inner.alloc_event(EvKind::Plain, 1);
-        let epoch = self.inner.st().ev(ev).epoch;
         let mut c = self.core.borrow_mut();
         let c = &mut *c;
+        assert!(amount > 0.0, "dse: an amount must be > 0, got {amount}");
+        assert!(amount <= c.capacity, "dse: amount {amount} exceeds the capacity {}", c.capacity);
+        let ev = self.inner.alloc_event(EvKind::Plain, 1);
+        let epoch = self.inner.st().ev(ev).epoch;
         let (side, fits) = if get {
             (&mut c.gets, amount <= c.level)
         } else {
@@ -113,18 +117,28 @@ impl Shared {
         } else {
             side.push(Op { ev, epoch, amount }, &self.inner);
         }
-        c.serve(&self.inner);
+        if c.waiting() {
+            c.serve(&self.inner);
+        }
         ev
     }
 
     /// Withdraw op `ev` if it still waits, then release the handle's reference.
+    #[inline(always)]
     fn drop_op(&self, ev: u32, get: bool) {
         if self.inner.state(ev) == EvState::Pending {
-            self.inner.st().ev(ev).state = EvState::Cancelled;
-            let mut c = self.core.borrow_mut();
-            if get { c.gets.dead += 1 } else { c.puts.dead += 1 }
-            c.serve(&self.inner);
+            return self.withdraw(ev, get);
         }
+        self.inner.release(ev);
+    }
+
+    #[inline(never)]
+    fn withdraw(&self, ev: u32, get: bool) {
+        self.inner.st().ev(ev).state = EvState::Cancelled;
+        let mut c = self.core.borrow_mut();
+        if get { c.gets.dead += 1 } else { c.puts.dead += 1 }
+        c.serve(&self.inner);
+        drop(c);
         self.inner.release(ev);
     }
 }
@@ -206,12 +220,14 @@ impl Get {
 }
 
 impl Drop for Put {
+    #[inline]
     fn drop(&mut self) {
         self.sh.drop_op(self.ev, false);
     }
 }
 
 impl Drop for Get {
+    #[inline]
     fn drop(&mut self) {
         self.sh.drop_op(self.ev, true);
     }
