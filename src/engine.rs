@@ -36,6 +36,7 @@ pub(crate) fn bad_delay(delay: f64) -> ! {
 const WAKE: u32 = 0; // resume process `idx` if its token still equals `token`
 const FIRE: u32 = 1; // process event `idx`: wake its waiters
 const INTERRUPT: u32 = 2; // deliver queued interrupt `token` to process `idx`
+const START: u32 = 3; // first resume of process `idx`, if its token still equals `token`
 const KIND_SHIFT: u32 = 30;
 const IDX_MASK: u32 = (1 << KIND_SHIFT) - 1;
 
@@ -226,8 +227,6 @@ struct ProcSlot {
     token: u32,
     event: u32,
     id: u64,
-    /// The event this process is registered on, so an interrupt can unregister it.
-    waiting_on: u32,
     started: bool,
 }
 
@@ -295,7 +294,7 @@ impl State {
     fn prefetch(&mut self, target: u32) {
         let idx = target & IDX_MASK;
         match target >> KIND_SHIFT {
-            WAKE => {
+            WAKE | START => {
                 let p = self.proc(idx);
                 prefetch(p as *const ProcSlot);
                 if let Some(t) = p.task {
@@ -364,7 +363,14 @@ impl State {
             self.ev(ev).more = l;
             l
         };
-        self.lists[list as usize].push(w);
+        let mut v = std::mem::take(&mut self.lists[list as usize]);
+        if v.len() >= 16 && v.len().is_power_of_two() {
+            // Interrupted waits leave stale registrations; drop them now and
+            // then, so a long-lived event's list stays as long as its live waiters.
+            v.retain(|&x| !self.stale(x));
+        }
+        v.push(w);
+        self.lists[list as usize] = v;
     }
 
     /// Return event `ev`'s overflow list, emptied, for reuse.
@@ -512,7 +518,14 @@ impl Inner {
                 }
             }
             FIRE => self.fire(idx),
-            _ => self.deliver_interrupt(idx, e.token),
+            INTERRUPT => self.deliver_interrupt(idx, e.token),
+            _ => {
+                let p = st.proc(idx);
+                if p.token == e.token {
+                    p.started = true;
+                    self.resume(idx);
+                }
+            }
         }
         true
     }
@@ -579,7 +592,6 @@ impl Inner {
     fn resume(&self, pid: u32) {
         let st = self.st();
         let p = st.proc(pid);
-        p.started = true;
         let ev = p.event;
         // SAFETY: a live process (its token matched) has its task.
         let task = unsafe { p.task.unwrap_unchecked() }.as_ptr();
@@ -587,12 +599,7 @@ impl Inner {
         // SAFETY: the task is a leaked Box or pool block, alive until its
         // poll returns Ready (which frees it), and never polled re-entrantly.
         let _ = unsafe { Pin::new_unchecked(&mut *task) }.poll_task(self, ev);
-        let st = self.st();
-        st.current = NONE;
-        if st.interrupt.is_some() {
-            // Delivered while the process waited on something that never looked.
-            drop(st.interrupt.take());
-        }
+        self.st().current = NONE;
     }
 
     /// Free the slot of the polled process, whose future just returned; the
@@ -604,7 +611,6 @@ impl Inner {
         let pid = st.current;
         let p = st.proc(pid);
         p.task = None;
-        p.waiting_on = NONE;
         p.token = p.token.wrapping_add(1);
         st.free_procs.push(pid);
         st.current = NONE;
@@ -678,7 +684,6 @@ impl Inner {
             if p.token != tag {
                 return false;
             }
-            p.waiting_on = NONE;
             self.resume(idx);
         } else {
             let c = st.ev(idx);
@@ -1023,10 +1028,7 @@ impl Inner {
                 s.refs -= 1;
                 return true;
             }
-            _ => {
-                st.proc(pid).waiting_on = ev;
-                st.add_waiter(ev, waiter(false, pid, token));
-            }
+            _ => st.add_waiter(ev, waiter(false, pid, token)),
         }
         false
     }
@@ -1074,7 +1076,7 @@ impl Inner {
             None => {
                 let pid = st.procs.len() as u32;
                 assert!(pid < IDX_MASK, "dse: too many live processes");
-                st.procs.push(ProcSlot { task: None, token: 0, event: 0, id: 0, waiting_on: NONE, started: false });
+                st.procs.push(ProcSlot { task: None, token: 0, event: 0, id: 0, started: false });
                 pid
             }
         };
@@ -1083,11 +1085,10 @@ impl Inner {
         p.token = p.token.wrapping_add(1);
         p.event = ev;
         p.id = id;
-        p.waiting_on = NONE;
         p.started = false;
         let token = p.token;
         st.ev(ev).aux = pid;
-        Self::push_now(st, WAKE, pid, token);
+        Self::push_now(st, START, pid, token);
         (ev, ProcessId(NonZeroU64::new(id).unwrap()))
     }
 
@@ -1160,40 +1161,13 @@ impl Inner {
         Self::push_now(st, INTERRUPT, pid, slot);
     }
 
-    /// Cancel the current wait of `pid`: queued wakes go stale and the awaited
-    /// event forgets it.
+    /// Cancel the current wait of `pid`: its queued wakes and its registration
+    /// on the awaited event go stale. A stale registration stays where it is
+    /// and is skipped when the event fires (or overwritten, or compacted
+    /// away, when waiters are added).
     fn detach(&self, pid: u32) {
-        let st = self.st();
-        let p = st.proc(pid);
+        let p = self.st().proc(pid);
         p.token = p.token.wrapping_add(1);
-        let ev = std::mem::replace(&mut p.waiting_on, NONE);
-        if ev == NONE {
-            return;
-        }
-        let mine = |w: u64| w & COND_WAITER == 0 && ((w >> 32) as u32) == pid;
-        let (first, more) = {
-            let s = st.ev(ev);
-            (s.waiter, s.more)
-        };
-        if mine(first) {
-            if more == NONE {
-                st.ev(ev).waiter = NO_WAITER;
-            } else {
-                let next = st.lists[more as usize].remove(0);
-                st.ev(ev).waiter = next;
-                if st.lists[more as usize].is_empty() {
-                    st.drop_list(ev);
-                }
-            }
-        } else if more != NONE {
-            let list = &mut st.lists[more as usize];
-            if let Some(i) = list.iter().position(|&w| mine(w)) {
-                list.remove(i);
-                if list.is_empty() {
-                    st.drop_list(ev);
-                }
-            }
-        }
     }
 
     fn deliver_interrupt(&self, pid: u32, slot: u32) {
@@ -1225,6 +1199,8 @@ impl Inner {
         }
         st.interrupt = Some(intr);
         self.resume(pid);
+        // Delivered while the process waited on something that never looked.
+        drop(self.st().interrupt.take());
     }
 
     // --- conditions -----------------------------------------------------------
@@ -1251,7 +1227,6 @@ impl Inner {
             for (pid, p) in st.procs.iter_mut().enumerate() {
                 if let Some(t) = p.task.take() {
                     p.token = p.token.wrapping_add(1);
-                    p.waiting_on = NONE;
                     st.free_procs.push(pid as u32);
                     tasks.push((t, p.event));
                 }

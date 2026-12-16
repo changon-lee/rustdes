@@ -735,3 +735,41 @@ jobs         2.961  2.936   -0.8%  -1.7
 store        1.997  1.981   -0.8%  -0.2
 tank         2.054  2.052   -0.1%  -0.3
 ```
+
+### Drop per-wait bookkeeping: waiting_on, started, the post-poll interrupt check (kept)
+
+Hacks first, each alone on handoff (6 rounds, all |z| <= 1): no
+`started` write per resume -0.9%, no `current` reset -1.6%, no post-poll
+interrupt check -0.7%, no stamps +0.2%, no `waiting_on` -2.2%, no
+interrupt check in a resumed wait -2.2%; all together -5.4% (z -3.2).
+Three of them go without changing behavior:
+
+- `waiting_on` (the event a process waits on, written per wait and
+  cleared per wake) existed so an interrupt could take the process's
+  registration out of the event's waiters. The interrupt's token bump
+  already makes that registration stale, and stale ones are skipped when
+  the event fires, overwritten when alone, and now compacted out of an
+  overflow list whenever it reaches 16, 32, 64... entries.
+- `started` is set by a START entry (the fourth entry kind, pushed by a
+  spawn) instead of by every resume.
+- The check for an interrupt nobody took moves from every resume to the
+  end of `deliver_interrupt`, the only place that sets one.
+
+New test: a waiter interrupted 40 times among two fellows wakes last
+(each re-wait joins at the back) and once; keeping only stale entries in
+the compaction fails it.
+
+```text
+workload    before  after   delta     z
+clock        4.373  4.460   +2.0%  +1.9
+handoff      5.929  5.908   -0.3%  -1.3
+conditions  10.218 10.241   +0.2%  +1.0
+interrupts   6.409  6.080   -5.1%  -2.2
+bank         3.042  3.009   -1.1%  -0.7
+jobs         2.950  2.874   -2.6%  -2.6
+store        1.997  1.968   -1.5%  -1.4
+tank         2.061  2.048   -0.7%  -0.2
+```
+
+The single-hack numbers were mostly placement noise: together these
+three bring handoff -0.3%.

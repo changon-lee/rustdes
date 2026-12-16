@@ -196,6 +196,36 @@ fn a_waiter_interrupted_by_an_earlier_fellow_does_not_hold_back_later_ones() {
 }
 
 #[test]
+fn a_waiter_interrupted_again_and_again_rejoins_at_the_back_each_time() {
+    let sim = Sim::new();
+    let ev = sim.event::<&str>();
+    let log = Log::new();
+    let mut procs = Vec::new();
+    for name in ["A", "B", "C"] {
+        let (s, e, l) = (sim.clone(), ev.clone(), log.clone());
+        procs.push(sim.process(async move {
+            let mut cuts = 0;
+            loop {
+                match (&e).await {
+                    Ok(_) => {
+                        l.push((name, cuts, s.now()));
+                        return Ok(());
+                    }
+                    Err(Error::Interrupted(_)) => cuts += 1,
+                    Err(err) => return Err(err),
+                }
+            }
+        }));
+    }
+    for k in 1..=40 {
+        interrupt_at(&sim, &procs[1], k as f64, &["cut"]);
+    }
+    at(&sim, 50.0, move || ev.succeed("v"));
+    sim.run();
+    assert_eq!(log.get(), [("A", 0, 50.0), ("C", 0, 50.0), ("B", 40, 50.0)]);
+}
+
+#[test]
 fn an_unhandled_interrupt_fails_the_process() {
     let sim = Sim::new();
     let log = Log::new();
