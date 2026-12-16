@@ -233,6 +233,11 @@ pub(crate) struct Adaptive {
     mins: [u64; 64],
     mask: u64,
     len: usize,
+    /// The key and bucket of the latest push to a bucket (radix mode), so a
+    /// run of pushes at one future time skips the bucket choice. `u64::MAX`
+    /// (no time maps to it) when unset; a refill unsets it.
+    hot_key: u64,
+    hot_i: usize,
 }
 
 const SMALL_MAX: usize = 48;
@@ -250,6 +255,8 @@ impl Adaptive {
             mins: [u64::MAX; 64],
             mask: 0,
             len: 0,
+            hot_key: u64::MAX,
+            hot_i: 0,
         }
     }
 
@@ -259,6 +266,9 @@ impl Adaptive {
 
     #[inline(always)]
     fn file(&mut self, e: Entry) {
+        if e.key == self.hot_key {
+            return put(&mut self.buckets[self.hot_i & 63], e);
+        }
         let x = e.key ^ self.last;
         if x == 0 {
             put(&mut self.b0, e);
@@ -267,6 +277,8 @@ impl Adaptive {
             put(&mut self.buckets[i], e);
             self.mins[i] = self.mins[i].min(e.key);
             self.mask |= 1 << i;
+            self.hot_key = e.key;
+            self.hot_i = i;
         }
     }
 
@@ -344,6 +356,7 @@ impl Adaptive {
     #[inline(never)]
     fn to_run(&mut self) {
         self.radix = false;
+        self.hot_key = u64::MAX;
         let mut all = std::mem::take(&mut self.run);
         for b in &mut self.buckets {
             all.append(b);
@@ -417,6 +430,7 @@ impl Adaptive {
     fn refill(&mut self, limit: u64) -> bool {
         self.b0.clear();
         self.head = 0;
+        self.hot_key = u64::MAX;
         if self.radix && self.len < SMALL_BACK {
             self.to_run();
         }
@@ -479,6 +493,7 @@ impl Adaptive {
         self.mask = 0;
         self.len = 0;
         self.radix = false;
+        self.hot_key = u64::MAX;
         all
     }
 

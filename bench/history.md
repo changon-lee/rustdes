@@ -367,3 +367,21 @@ jobs         3.257  3.207   -1.5%  -1.8
 store        2.443  2.403   -1.6%  -2.9
 tank         2.402  2.419   +0.7%  +1.4
 ```
+
+### Cache the bucket of the latest push in radix mode (kept)
+
+Processes that wake together with the same delay push the same future key
+one after another (clock: the processes on one period; interrupts: the
+interrupters). Each push chose its bucket again (xor, bit scan, minimum
+update, mask update). The queue now keeps the key and bucket of the latest
+push to a bucket and appends straight there on a repeat; a refill (which
+moves `last`, and so every bucket choice), a switch to the run, and a drain
+unset it.
+
+```text
+workload    before  after   delta     z
+clock        5.557  5.095   -8.3%  -3.8
+handoff      6.476  6.511   +0.5%  +0.4
+conditions  13.302 13.133   -1.3%  -1.8
+interrupts   7.194  6.714   -6.7%  -3.7
+```
