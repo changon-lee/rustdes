@@ -590,3 +590,54 @@ tank         2.086  2.039   -2.3%  -2.5
 On the way: inlining the container's `op` alone made tank 5% slower,
 because `Container::get`/`put` (only `#[inline]`) then stayed calls that
 returned the bigger handle; forcing them inline fixed it.
+
+### Count the engine in event slots only once its owner is gone (kept)
+
+Every counted slot took an engine strong count at alloc and gave it back
+at free (1390a75). Removing those two counts outright made event_ping
+1.2 ns faster per round (40.5 to 39.3 ns, min of three), the most of any
+single engine feature (removing stamps, the per-wait token bump, the
+interrupt check after a poll or the `started` write: under 0.3 ns each).
+While the owning `Sim` lives it keeps the engine, so the slots need no
+count. When it is dropped (after `teardown`) the engine is orphaned: the
+live counted slots are counted once, take one engine count among them,
+and from then on alloc and free keep that tally (a clone of the `Sim` can
+still make events), giving the count back when it reaches zero. In normal
+use alloc and free only test a flag. New test: handles made through a
+clone after the owner is gone outlive the clone.
+
+```text
+workload    before  after   delta     z     rerun
+clock        5.122  5.152   +0.6%  +0.8
+handoff      6.462  6.189   -4.2%  -2.0     6.288 6.219 -1.1%
+conditions  12.262 11.939   -2.6%  -1.4
+interrupts   6.669  6.588   -1.2%  -1.2
+bank         3.090  3.153   +2.0%  +2.0     3.112 3.177 +2.1%
+jobs         2.994  3.105   +3.7%  +2.9     3.018 3.080 +2.0%
+store        1.949  1.984   +1.8%  +2.4     1.986 1.998 +0.6%
+tank         2.055  2.207   +7.4%  +3.8     2.117 2.274 +7.4%
+```
+
+The tank rise is placement, not work: the filler's poll compiles to the
+same 908 instructions in both builds (only State field offsets move by 4
+bytes), yet takes 14% more samples. Built both with
+`-C llvm-args=-x86-branches-within-32B-boundaries` (the Skylake-family
+JCC erratum: a jump that crosses or ends on a 32-byte boundary keeps its
+window out of the uop cache), tank's rise drops to +1.8% and bank turns
+to -3.0%, while handoff (-3.3%) and conditions (-2.1%) keep their gains:
+
+```text
+workload    before  after   delta     z     (both with 32B branch alignment)
+clock        5.117  5.296   +3.5%  +2.3
+handoff      6.399  6.188   -3.3%  -2.4
+conditions  12.203 11.943   -2.1%  -1.7
+interrupts   6.736  6.811   +1.1%  +0.6
+bank         3.203  3.106   -3.0%  -3.6
+jobs         3.008  3.033   +0.8%  +0.8
+store        1.995  2.006   +0.6%  +0.8
+tank         2.084  2.122   +1.8%  +1.3
+```
+
+So code placement alone moves a workload by up to about 7% on this CPU,
+in either direction, from changes that do not touch its code. Kept for
+handoff and conditions; the bar's runs need margin for placement.

@@ -240,8 +240,13 @@ pub(crate) struct State {
     settle: bool,
     /// The queue position of the latest operation settled at once.
     settled_at: u64,
-    /// The engine's own `Rc` pointer, for the counts event slots hold.
+    /// The engine's own `Rc` pointer, for the count event slots hold.
     me: *const Inner,
+    /// Set when the owning `Sim` is dropped: from then on `orphan_slots`
+    /// counts the live slots (but operations'), which hold one engine count
+    /// while there are any.
+    orphaned: bool,
+    orphan_slots: u32,
 }
 
 impl State {
@@ -327,11 +332,12 @@ pub struct Inner {
 /// The `ev` of an operation's handle that settled at once, with no event.
 pub(crate) const SETTLED: u32 = NONE - 1;
 
-/// A handle's pointer to the engine. It holds no count of its own: every
-/// live event slot but an operation's holds one strong count of the engine's
-/// `Rc`, taken when the slot is made and given back when it is freed, so a
-/// handle to a live slot always points to a live engine. Cloning or dropping a handle then
-/// touches only its slot's count.
+/// A handle's pointer to the engine. It holds no count of its own. While the
+/// owning `Sim` lives, it keeps the engine; once it is gone, the live event
+/// slots (but operations', whose handles hold a resource's `Rc`) hold one
+/// strong count of the engine's `Rc` among them (`State::orphan_slots`). So a
+/// handle to a live slot always points to a live engine, and making, cloning,
+/// dropping or freeing a handle costs no count while the simulation is used.
 #[derive(Clone, Copy)]
 pub(crate) struct Eng(NonNull<Inner>);
 
@@ -406,6 +412,8 @@ impl Inner {
                 settle: false,
                 settled_at: u64::MAX,
                 me: std::ptr::null(),
+                orphaned: false,
+                orphan_slots: 0,
             }),
         }
     }
@@ -667,9 +675,8 @@ impl Inner {
             s.ok = false;
             s.defused = false;
             s.aux = 0;
-            if kind != EvKind::Op {
-                // SAFETY: `me` is this engine's Rc pointer.
-                unsafe { Rc::increment_strong_count(st.me) };
+            if kind != EvKind::Op && st.orphaned {
+                self.count_orphan_slot();
             }
             i
         } else {
@@ -695,11 +702,43 @@ impl Inner {
             defused: false,
             kind,
         });
-        if kind != EvKind::Op {
+        if kind != EvKind::Op && st.orphaned {
+            self.count_orphan_slot();
+        }
+        i
+    }
+
+    /// A new slot made after the owning `Sim` was dropped (through a clone).
+    #[cold]
+    fn count_orphan_slot(&self) {
+        let st = self.st();
+        if st.orphan_slots == 0 {
             // SAFETY: `me` is this engine's Rc pointer.
             unsafe { Rc::increment_strong_count(st.me) };
         }
-        i
+        st.orphan_slots += 1;
+    }
+
+    /// A counted slot was freed after the owning `Sim` was dropped. Returns
+    /// true if it was the last, whose engine count the caller gives back.
+    #[cold]
+    fn uncount_orphan_slot(&self) -> bool {
+        let st = self.st();
+        st.orphan_slots -= 1;
+        st.orphan_slots == 0
+    }
+
+    /// The owning `Sim` is being dropped (after `teardown`): the live slots
+    /// take over keeping the engine, with one count among them.
+    pub(crate) fn orphan(&self) {
+        let st = self.st();
+        st.orphaned = true;
+        let live = st.events.iter().filter(|s| s.state != EvState::Free && s.kind != EvKind::Op).count();
+        st.orphan_slots = live as u32;
+        if live > 0 {
+            // SAFETY: `me` is this engine's Rc pointer.
+            unsafe { Rc::increment_strong_count(st.me) };
+        }
     }
 
     #[inline]
@@ -709,9 +748,10 @@ impl Inner {
 
     /// Drop a handle's reference, freeing the slot (out of line) at zero:
     /// small enough for a handle's drop to inline where it is dropped.
-    /// Returns true if that freed a slot holding an engine count, which the
-    /// caller then gives back (`Eng::drop_handle`). An operation's slot holds
-    /// none, so its handle can ignore the result.
+    /// Returns true if that freed the last slot holding the engine count of
+    /// an orphaned engine, which the caller then gives back
+    /// (`Eng::drop_handle`). An operation's slot never does, so its handle
+    /// can ignore the result.
     #[inline(always)]
     pub(crate) fn release_handle(&self, ev: u32) -> bool {
         let s = self.st().ev(ev);
@@ -739,8 +779,8 @@ impl Inner {
     /// Free a slot: the plain case inline (no drop glue, no overflow list),
     /// the rest out of line. The out-of-line path moves the value out to a
     /// guard on the stack, which costs a store-forwarding stall.
-    /// Returns whether the slot held an engine count (all but operations'),
-    /// for the caller to give back.
+    /// Returns true if it was the last slot holding an orphaned engine's
+    /// count, for the caller to give back.
     #[inline(always)]
     fn free_event(&self, ev: u32) -> bool {
         let st = self.st();
@@ -748,16 +788,17 @@ impl Inner {
         let counted = s.kind != EvKind::Op;
         if s.value.needs_drop() || s.more != NONE {
             self.free_event_slow(ev);
-            return counted;
+        } else {
+            s.value.forget_plain();
+            s.state = EvState::Free;
+            s.epoch = s.epoch.wrapping_add(1);
+            s.waiter = NO_WAITER;
+            let next = st.free_event;
+            st.ev(ev).aux = next;
+            st.free_event = ev;
         }
-        s.value.forget_plain();
-        s.state = EvState::Free;
-        s.epoch = s.epoch.wrapping_add(1);
-        s.waiter = NO_WAITER;
-        let next = st.free_event;
-        st.ev(ev).aux = next;
-        st.free_event = ev;
-        counted
+        // Read after the slow path, which may run user code.
+        counted && self.st().orphaned && self.uncount_orphan_slot()
     }
 
     #[inline(never)]
@@ -1004,9 +1045,10 @@ impl Inner {
             // the event would change nothing anyone can see. Free it now.
             debug_assert!(s.waiter == NO_WAITER && s.more == NONE);
             s.refs = 0;
-            self.free_event(ev);
-            // SAFETY: a process slot holds a count; the run loop holds another.
-            unsafe { self.unref() };
+            if self.free_event(ev) {
+                // SAFETY: the run loop holds another count.
+                unsafe { self.unref() };
+            }
             return;
         }
         s.ok = r.is_ok();

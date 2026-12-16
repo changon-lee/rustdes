@@ -64,6 +64,7 @@ impl Drop for Sim {
     fn drop(&mut self) {
         if self.owner {
             self.inner.teardown();
+            self.inner.orphan();
         }
     }
 }

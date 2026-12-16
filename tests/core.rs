@@ -607,3 +607,23 @@ fn handles_outlive_their_simulation_and_drop_its_values_last() {
     drop(ev2);
     assert_eq!(Rc::strong_count(&token), 1);
 }
+
+#[test]
+fn handles_made_through_a_clone_after_the_owner_is_gone_outlive_the_clone() {
+    let token = Rc::new(());
+    let sim = Sim::new();
+    let clone = sim.clone();
+    let early = sim.event::<u64>();
+    drop(sim); // the owner goes while `early` lives
+    let ev = clone.event::<Rc<()>>();
+    ev.succeed(token.clone());
+    early.succeed(4);
+    clone.run();
+    drop(clone); // only the slots keep the simulation now
+    assert!(ev.processed());
+    assert_eq!(early.value().unwrap().unwrap(), 4);
+    drop(early);
+    assert_eq!(Rc::strong_count(&token), 2);
+    drop(ev);
+    assert_eq!(Rc::strong_count(&token), 1);
+}
