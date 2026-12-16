@@ -8,7 +8,10 @@ retires (about a dozen cycles). This disassembles every function whose
 demangled name contains one of the substrings (default: dse and bench code)
 and prints each wide stack load that covers a narrower store made within the
 previous 40 instructions of straight-line code, with no store in between
-that wrote the whole load range.
+that wrote the whole load range. It also flags a wide load, soon after a
+call, from the stack slot passed to the call in %rcx: on Windows x64 a
+struct over 8 bytes is returned through such a slot, and the callee fills
+it field by field.
 """
 import os
 import re
@@ -60,6 +63,8 @@ def scan(name, lo, hi):
                           f"--stop-address={hi + base:#x}", EXE], capture_output=True, text=True).stdout
     recent = []  # (index, offset, size, text)
     found = []
+    rcx_slot = None  # (index, offset) of the latest `leaq OFF(%rsp), %rcx`
+    returned = None  # (index, offset, call text) after a call with rcx_slot
     for i, line in enumerate(dis.splitlines()):
         head, _, rest = line.partition(":")
         rest = rest.strip()
@@ -67,7 +72,14 @@ def scan(name, lo, hi):
             continue
         mn, _, ops = rest.replace("\t", " ").partition(" ")
         ops = ops.split("#")[0].strip()
+        if mn == "leaq" and ops.endswith(", %rcx"):
+            m = MEM.fullmatch(ops[: -len(", %rcx")])
+            rcx_slot = (i, int(m.group(1) or "0", 0)) if m else None
         if mn.startswith(("j", "call", "ret")):
+            if mn.startswith("call") and rcx_slot and i - rcx_slot[0] < 12:
+                returned = (i, rcx_slot[1], f"{head.strip()} {rest}")
+            elif mn.startswith("call"):
+                returned = None
             recent = [r for r in recent if i - r[0] < 40] if mn.startswith("j") else []
             continue
         a = access(mn, ops)
@@ -79,6 +91,10 @@ def scan(name, lo, hi):
             recent.append((i, off, size, f"{head.strip()} {rest}"))
             recent = [r for r in recent if i - r[0] < 40]
         else:
+            if returned and size >= 16 and i - returned[0] < 12 and returned[1] <= off < returned[1] + 24 \
+                    and not any(r[0] > returned[0] and r[1] <= off and off + size <= r[1] + r[2] for r in recent):
+                found.append((f"(returned by) {returned[2]}", f"{head.strip()} {rest}"))
+                continue
             for (j, so, ss, text) in recent:
                 if ss < size and off <= so and so + ss <= off + size and i - j < 40:
                     found.append((text, f"{head.strip()} {rest}"))

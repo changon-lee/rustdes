@@ -310,11 +310,13 @@ impl<T: 'static> Store<T> {
     }
 
     /// A put that triggers once `item` is in the store.
+    #[inline]
     pub fn put(&self, item: T) -> Put<T> {
         self.0.put(item, 0.0)
     }
 
     /// A get that triggers with the item it took.
+    #[inline]
     pub fn get(&self) -> Get<T> {
         self.0.get(None)
     }
@@ -344,11 +346,13 @@ impl<T: 'static> FilterStore<T> {
         FilterStore::new(sim, usize::MAX)
     }
 
+    #[inline]
     pub fn put(&self, item: T) -> Put<T> {
         self.0.put(item, 0.0)
     }
 
     /// A get that takes the first item.
+    #[inline]
     pub fn get(&self) -> Get<T> {
         self.0.get(None)
     }
@@ -386,10 +390,12 @@ impl<T: 'static> PriorityStore<T> {
 
     /// # Panics
     /// If `priority` is nan.
+    #[inline]
     pub fn put(&self, item: T, priority: f64) -> Put<T> {
         self.0.put(item, priority)
     }
 
+    #[inline]
     pub fn get(&self) -> Get<T> {
         self.0.get(None)
     }

@@ -235,7 +235,17 @@ impl Shared {
         })
     }
 
+    /// A new request's handle. Built here, inline in the caller, from the
+    /// (rec, ev) pair `add_request` returns in a register: a 16-byte struct
+    /// returned from an out-of-line call goes through the stack on Windows
+    /// x64, filled field by field and read back whole (a forwarding stall).
+    #[inline(always)]
     fn request(self: &Rc<Self>, key: f64, preempt: bool) -> Request {
+        let (rec, ev) = self.add_request(key, preempt);
+        Request { sh: self.clone(), rec, ev }
+    }
+
+    fn add_request(&self, key: f64, preempt: bool) -> (u32, u32) {
         assert!(!key.is_nan(), "dse: a priority must not be nan");
         let ev = self.inner.alloc_event(EvKind::Plain, 1);
         let (owner_pid, owner_id) = self.inner.current_owner();
@@ -263,7 +273,7 @@ impl Shared {
             c.enqueue(rec);
         }
         drop(c);
-        Request { sh: self.clone(), rec, ev }
+        (rec, ev)
     }
 
     fn count(&self) -> usize {
@@ -371,7 +381,7 @@ pub struct Acquire {
 impl Future for Acquire {
     type Output = Result<Request, Error>;
 
-    #[inline]
+    #[inline(always)]
     fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = &mut *self;
         let req = this.req.as_ref().expect("Acquire polled after completion");
@@ -423,6 +433,7 @@ impl Resource {
     }
 
     /// A request for one slot. It is granted at once if a slot is free.
+    #[inline]
     pub fn request(&self) -> Request {
         self.0.request(0.0, false)
     }
@@ -444,6 +455,7 @@ impl PriorityResource {
 
     /// # Panics
     /// If `priority` is nan.
+    #[inline]
     pub fn request(&self, priority: f64) -> Request {
         self.0.request(priority, false)
     }
@@ -468,6 +480,7 @@ impl PreemptiveResource {
 
     /// # Panics
     /// If `priority` is nan.
+    #[inline]
     pub fn request(&self, priority: f64, preempt: bool) -> Request {
         self.0.request(priority, preempt)
     }

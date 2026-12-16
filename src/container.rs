@@ -153,6 +153,7 @@ impl Container {
     ///
     /// # Panics
     /// Unless `0 < amount <= capacity`.
+    #[inline]
     pub fn put(&self, amount: f64) -> Put {
         Put { ev: self.0.op(amount, false), sh: self.0.clone() }
     }
@@ -161,6 +162,7 @@ impl Container {
     ///
     /// # Panics
     /// Unless `0 < amount <= capacity`.
+    #[inline]
     pub fn get(&self, amount: f64) -> Get {
         Get { ev: self.0.op(amount, true), sh: self.0.clone(), amount }
     }

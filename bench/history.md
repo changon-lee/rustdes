@@ -253,3 +253,30 @@ jobs         3.728  3.669   -1.6%  -1.4
 store        2.757  2.656   -3.7%  -3.3
 tank         2.924  2.865   -2.0%  -2.2
 ```
+
+### Build handles inline instead of returning them through the stack (kept)
+
+On Windows x64 a struct over 8 bytes comes back from a call through a stack
+slot the callee fills field by field; the caller then copies it with 16-byte
+loads, which cannot be forwarded from the narrower stores: a stall per call.
+`bench/stalls.py` now flags a wide load from the slot passed in `%rcx` soon
+after a call. It found `Container::get` (tank), `Resource::request` and
+`PreemptiveResource::request` (bank, jobs), `Acquire::poll` (jobs) and
+`Sim::any_of` (conditions). The fix: `#[inline]` on the public handle
+constructors (`event`, `timeout`, `process`, `any_of`/`all_of` forced, store,
+container and resource ops), `#[inline(always)]` on `Acquire::poll`, and the
+resource's out-of-line part returns `(rec, ev)` in a register while the
+inline wrapper builds the `Request`. The scan then finds no flagged call in
+a workload's poll.
+
+```text
+workload    before  after   delta     z
+clock        5.594  5.565   -0.5%  +0.6
+handoff      7.194  7.242   +0.7%  +0.9
+conditions  14.178 13.797   -2.7%  -2.2
+interrupts   7.564  7.361   -2.7%  -2.0
+bank         3.778  3.566   -5.6%  -3.8
+jobs         3.658  3.383   -7.5%  -3.8
+store        2.682  2.683   +0.0%  -0.5
+tank         2.879  2.702   -6.1%  -3.8
+```

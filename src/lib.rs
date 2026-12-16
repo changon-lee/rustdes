@@ -154,6 +154,7 @@ impl Sim {
     /// Its future returns `Ok(value)` to succeed or `Err(error)` to fail; `?`
     /// on an interrupted wait fails it with that interrupt. A failed process
     /// that nothing waits for makes `run` panic.
+    #[inline]
     pub fn process<T, F>(&self, future: F) -> Process<T>
     where
         T: 'static,
@@ -169,6 +170,7 @@ impl Sim {
     }
 
     /// A pending event, for `succeed` or `fail`.
+    #[inline]
     pub fn event<T: 'static>(&self) -> Event<T> {
         let ev = self.inner.alloc_event(engine::EvKind::Plain, 1);
         Event { inner: self.inner.clone(), ev, _t: PhantomData }
@@ -178,11 +180,13 @@ impl Sim {
     ///
     /// # Panics
     /// If `delay` is negative or nan.
+    #[inline]
     pub fn timeout(&self, delay: f64) -> Event<()> {
         self.timeout_with(delay, ())
     }
 
     /// An event that succeeds with `value`, `delay` from now.
+    #[inline]
     pub fn timeout_with<T: 'static>(&self, delay: f64, value: T) -> Event<T> {
         let ev = self.inner.timeout(delay, value);
         Event { inner: self.inner.clone(), ev, _t: PhantomData }
@@ -199,12 +203,14 @@ impl Sim {
     }
 
     /// An event that succeeds when any event of `set` succeeded.
+    #[inline(always)]
     pub fn any_of<S: EventSet>(&self, set: S) -> AnyOf<S> {
         let ev = condition::new_condition(&self.inner, &set, false);
         AnyOf { inner: self.inner.clone(), ev, set }
     }
 
     /// An event that succeeds when every event of `set` succeeded.
+    #[inline(always)]
     pub fn all_of<S: EventSet>(&self, set: S) -> AllOf<S> {
         let ev = condition::new_condition(&self.inner, &set, true);
         AllOf { inner: self.inner.clone(), ev, set }
