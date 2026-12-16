@@ -6,12 +6,18 @@
 
 use std::mem::{MaybeUninit, align_of, size_of};
 
-type Buf = [usize; 3];
+type Buf = [usize; 2];
 
+/// `tag` says what the buffer holds: nothing (`EMPTY_TAG`), a value with no
+/// drop glue (`PLAIN_TAG`), or a value whose drop function is the tag itself.
+/// So freeing a slot that held a plain value (a number, a unit) calls nothing.
 pub(crate) struct ValueBox {
     buf: MaybeUninit<Buf>,
-    drop: Option<unsafe fn(*mut Buf)>,
+    tag: usize,
 }
+
+const EMPTY_TAG: usize = 0;
+const PLAIN_TAG: usize = 1;
 
 const fn inline<T>() -> bool {
     size_of::<T>() <= size_of::<Buf>() && align_of::<T>() <= align_of::<Buf>()
@@ -26,24 +32,26 @@ unsafe fn drop_boxed<T>(p: *mut Buf) {
 }
 
 impl ValueBox {
-    pub const EMPTY: ValueBox = ValueBox { buf: MaybeUninit::uninit(), drop: None };
+    pub const EMPTY: ValueBox = ValueBox { buf: MaybeUninit::uninit(), tag: EMPTY_TAG };
 
     #[inline]
     pub fn is_set(&self) -> bool {
-        self.drop.is_some()
+        self.tag != EMPTY_TAG
     }
 
     #[inline]
     pub fn put<T>(&mut self, v: T) {
-        debug_assert!(self.drop.is_none());
+        debug_assert!(self.tag == EMPTY_TAG);
         let p = self.buf.as_mut_ptr();
         unsafe {
             if inline::<T>() {
                 p.cast::<T>().write(v);
-                self.drop = Some(drop_inline::<T>);
+                let d: unsafe fn(*mut Buf) = drop_inline::<T>;
+                self.tag = if std::mem::needs_drop::<T>() { d as usize } else { PLAIN_TAG };
             } else {
                 p.cast::<Box<T>>().write(Box::new(v));
-                self.drop = Some(drop_boxed::<T>);
+                let d: unsafe fn(*mut Buf) = drop_boxed::<T>;
+                self.tag = d as usize;
             }
         }
     }
@@ -52,7 +60,7 @@ impl ValueBox {
     /// The box holds a T.
     #[inline]
     pub unsafe fn get<T>(&self) -> &T {
-        debug_assert!(self.drop.is_some());
+        debug_assert!(self.tag != EMPTY_TAG);
         let p = self.buf.as_ptr();
         unsafe { if inline::<T>() { &*p.cast::<T>() } else { &**p.cast::<Box<T>>() } }
     }
@@ -61,16 +69,27 @@ impl ValueBox {
     /// The box holds a T. It is empty afterwards.
     #[inline]
     pub unsafe fn take<T>(&mut self) -> T {
-        debug_assert!(self.drop.is_some());
-        self.drop = None;
+        debug_assert!(self.tag != EMPTY_TAG);
+        self.tag = EMPTY_TAG;
         let p = self.buf.as_ptr();
         unsafe { if inline::<T>() { p.cast::<T>().read() } else { *p.cast::<Box<T>>().read() } }
+    }
+
+    /// Empty the box, returning a guard that drops the old value when dropped
+    /// (the drop may run user code, so callers drop it once they hold no
+    /// borrow of the engine). Returns None when nothing needs dropping.
+    #[inline(always)]
+    pub fn clear(&mut self) -> Option<ValueBox> {
+        let tag = std::mem::replace(&mut self.tag, EMPTY_TAG);
+        (tag > PLAIN_TAG).then(|| ValueBox { buf: self.buf, tag })
     }
 }
 
 impl Drop for ValueBox {
     fn drop(&mut self) {
-        if let Some(d) = self.drop.take() {
+        if self.tag > PLAIN_TAG {
+            // SAFETY: a tag above PLAIN_TAG is the drop function of the value put.
+            let d: unsafe fn(*mut Buf) = unsafe { std::mem::transmute(self.tag) };
             unsafe { d(self.buf.as_mut_ptr()) }
         }
     }

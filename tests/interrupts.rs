@@ -164,6 +164,38 @@ fn an_interrupt_from_a_fellow_waiter_beats_the_shared_event() {
 }
 
 #[test]
+fn a_waiter_interrupted_by_an_earlier_fellow_does_not_hold_back_later_ones() {
+    let sim = Sim::new();
+    let ev = sim.event::<&str>();
+    let log = Log::new();
+    let slot: std::rc::Rc<std::cell::RefCell<Option<Process<()>>>> = Default::default();
+    let (e, sl, l) = (ev.clone(), slot.clone(), log.clone());
+    sim.process(async move {
+        let v = (&e).await?;
+        l.push(("first", v));
+        sl.borrow().as_ref().unwrap().interrupt_with("cut in");
+        Ok(())
+    });
+    for name in ["second", "third"] {
+        let (e, l) = (ev.clone(), log.clone());
+        let p = sim.process(async move {
+            match (&e).await {
+                Ok(v) => l.push((name, v)),
+                Err(Error::Interrupted(i)) => l.push((name, cause(&i))),
+                Err(err) => return Err(err),
+            }
+            Ok(())
+        });
+        if name == "second" {
+            *slot.borrow_mut() = Some(p);
+        }
+    }
+    at(&sim, 3.0, move || ev.succeed("v"));
+    sim.run();
+    assert_eq!(log.get(), [("first", "v"), ("third", "v"), ("second", "cut in")]);
+}
+
+#[test]
 fn an_unhandled_interrupt_fails_the_process() {
     let sim = Sim::new();
     let log = Log::new();

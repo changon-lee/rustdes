@@ -193,7 +193,7 @@ impl<T: 'static> Shared<T> {
     fn put(self: &Rc<Self>, item: T, priority: f64) -> Put<T> {
         assert!(!priority.is_nan(), "dse: a priority must not be nan");
         let ev = self.inner.alloc_event(EvKind::Plain, 1);
-        let epoch = self.inner.st().events[ev as usize].epoch;
+        let epoch = self.inner.st().ev(ev).epoch;
         let mut c = self.core.borrow_mut();
         if c.dead_puts >= 32 && c.dead_puts * 2 >= c.puts.len() {
             let inner = &self.inner;
@@ -215,7 +215,7 @@ impl<T: 'static> Shared<T> {
 
     fn get(self: &Rc<Self>, filter: Option<Filter<T>>) -> Get<T> {
         let ev = self.inner.alloc_event(EvKind::Plain, 1);
-        let epoch = self.inner.st().events[ev as usize].epoch;
+        let epoch = self.inner.st().ev(ev).epoch;
         let mut c = self.core.borrow_mut();
         if c.dead_gets >= 32 && c.dead_gets * 2 >= c.gets.len() {
             let inner = &self.inner;
@@ -238,7 +238,7 @@ impl<T: 'static> Shared<T> {
     /// Withdraw op `ev` if it still waits, then release the handle's reference.
     fn drop_op(&self, ev: u32, get: bool) {
         if self.inner.state(ev) == EvState::Pending {
-            self.inner.st().events[ev as usize].state = EvState::Cancelled;
+            self.inner.st().ev(ev).state = EvState::Cancelled;
             let mut c = self.core.borrow_mut();
             if get { c.dead_gets += 1 } else { c.dead_puts += 1 }
             c.serve(&self.inner);
@@ -469,7 +469,7 @@ impl<T: 'static> Waitable for Get<T> {
     }
     #[inline]
     fn output(&self) -> T {
-        let v = &mut self.sh.inner.st().events[self.ev as usize].value;
+        let v = &mut self.sh.inner.st().ev(self.ev).value;
         assert!(v.is_set(), "dse: the item of this get was already taken");
         unsafe { v.take::<T>() }
     }

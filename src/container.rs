@@ -50,7 +50,7 @@ impl Waitlist {
 
 /// Whether event slot `ev` still belongs to the op that queued it and waits.
 pub(crate) fn live(inner: &Inner, ev: u32, epoch: u32) -> bool {
-    let s = &inner.st().events[ev as usize];
+    let s = inner.st().ev(ev);
     s.epoch == epoch && s.state == EvState::Pending
 }
 
@@ -98,7 +98,7 @@ impl Shared {
         assert!(amount <= c.capacity, "dse: amount {amount} exceeds the capacity {}", c.capacity);
         drop(c);
         let ev = self.inner.alloc_event(EvKind::Plain, 1);
-        let epoch = self.inner.st().events[ev as usize].epoch;
+        let epoch = self.inner.st().ev(ev).epoch;
         let mut c = self.core.borrow_mut();
         let c = &mut *c;
         let (side, fits) = if get {
@@ -120,7 +120,7 @@ impl Shared {
     /// Withdraw op `ev` if it still waits, then release the handle's reference.
     fn drop_op(&self, ev: u32, get: bool) {
         if self.inner.state(ev) == EvState::Pending {
-            self.inner.st().events[ev as usize].state = EvState::Cancelled;
+            self.inner.st().ev(ev).state = EvState::Cancelled;
             let mut c = self.core.borrow_mut();
             if get { c.gets.dead += 1 } else { c.puts.dead += 1 }
             c.serve(&self.inner);

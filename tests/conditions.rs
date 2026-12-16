@@ -176,3 +176,36 @@ fn a_condition_over_another_simulations_event_panics() {
     let foreign = other.event::<()>();
     assert!(panic_message(|| drop(sim.all_of((sim.event::<()>(), foreign)))).contains("belong to its simulation"));
 }
+
+#[test]
+fn waiters_on_an_event_a_decided_condition_watched_resume_in_order() {
+    let sim = Sim::new();
+    let early = sim.timeout(1.0);
+    let later = sim.event::<u32>();
+    let seen = Log::new();
+    let (s, l) = (sim.clone(), seen.clone());
+    let lt = later.clone();
+    sim.process(async move {
+        // Decided by `early`, so its watch on `later` is left behind, stale.
+        s.any_of((&early, &lt)).await?;
+        l.push(("cond", s.now()));
+        Ok(())
+    });
+    for name in ["p1", "p2", "p3"] {
+        let (s, l, lt) = (sim.clone(), seen.clone(), later.clone());
+        sim.process(async move {
+            s.wait(2.0).await?;
+            lt.await?;
+            l.push((name, s.now()));
+            Ok(())
+        });
+    }
+    let s = sim.clone();
+    sim.process(async move {
+        s.wait(3.0).await?;
+        later.succeed(7);
+        Ok(())
+    });
+    sim.run();
+    assert_eq!(seen.get(), [("cond", 1.0), ("p1", 3.0), ("p2", 3.0), ("p3", 3.0)]);
+}

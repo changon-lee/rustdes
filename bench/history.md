@@ -151,3 +151,28 @@ tank         3.433  3.429   -0.1%  +0.1
 
 Tried and dropped: a run of at most 24 (bank, about 36 entries, then stays
 in the buckets: +6.2%, z +3.6, against the 48 run).
+
+### A 64-byte event slot with one inline waiter (kept)
+
+The event slot shrank from 96 bytes to 64 (one cache line, aligned): the
+waiter list became one inline waiter word plus an index into reused
+overflow lists, a condition keeps its snapshot in its value buffer, and
+the inline value buffer holds 16 bytes (larger values are boxed, as errors
+already were). Freeing a value with no drop glue calls nothing (it called a
+no-op drop function through a pointer). A stale first waiter (a decided
+condition's watch) is overwritten instead of pushing the next waiter to a
+list. Slot and process lookups skip bounds checks (slots are never removed,
+so every index handed out stays valid). The run loop drops a redundant
+liveness check (a freed process slot always has a bumped token).
+
+```text
+workload    before  after   delta     z
+clock        5.635  5.450   -3.3%  -1.4
+handoff      8.449  7.712   -8.7%  -3.8
+conditions  18.458 15.344  -16.9%  -3.8
+interrupts   7.370  7.252   -1.6%  -1.1
+bank         3.886  3.849   -1.0%  -1.1
+jobs         3.916  3.834   -2.1%  -1.3
+store        3.170  3.005   -5.2%  -2.6
+tank         3.424  3.229   -5.7%  -3.8
+```

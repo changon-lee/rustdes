@@ -153,7 +153,7 @@ impl<T: 'static> Event<T> {
 
     /// Let this event fail with nothing waiting for it, without a panic.
     pub fn defuse(&self) {
-        self.inner.st().events[self.ev as usize].defused = true;
+        self.inner.st().ev(self.ev).defused = true;
     }
 
     /// The outcome once triggered.
@@ -194,7 +194,7 @@ impl<T: Clone + 'static> Waitable for Event<T> {
     }
     #[inline]
     fn output(&self) -> T {
-        unsafe { self.inner.st().events[self.ev as usize].value.get::<T>() }.clone()
+        unsafe { self.inner.st().ev(self.ev).value.get::<T>() }.clone()
     }
 }
 
@@ -275,7 +275,7 @@ impl<T: Clone + 'static> Waitable for Process<T> {
     }
     #[inline]
     fn output(&self) -> T {
-        unsafe { self.inner.st().events[self.ev as usize].value.get::<T>() }.clone()
+        unsafe { self.inner.st().ev(self.ev).value.get::<T>() }.clone()
     }
 }
 

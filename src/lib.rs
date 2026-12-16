@@ -141,7 +141,7 @@ impl Sim {
         self.inner.assert_outside_process();
         assert!(Rc::ptr_eq(event.engine(), &self.inner), "dse: the event belongs to another simulation");
         // run_until_event is the event's waiter: its failure is returned, not a panic.
-        self.inner.st().events[event.slot() as usize].defused = true;
+        self.inner.st().ev(event.slot()).defused = true;
         while self.inner.state(event.slot()) != EvState::Processed {
             assert!(self.inner.step_before(u64::MAX), "dse: the queue ran empty before the event was processed");
         }

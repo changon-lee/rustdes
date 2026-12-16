@@ -30,7 +30,7 @@ pub trait EventSet: set_sealed::Sealed {
 /// Whether event `ev` was processed, successfully, no later than `snap`.
 #[inline]
 fn done_by(inner: &Inner, ev: u32, snap: u64) -> bool {
-    let s = &inner.st().events[ev as usize];
+    let s = inner.st().ev(ev);
     s.state == EvState::Processed && s.ok && s.stamp <= snap
 }
 
@@ -91,7 +91,7 @@ pub(crate) fn new_condition<S: EventSet>(inner: &Rc<Inner>, set: &S, all: bool) 
     set.each(|eng, child| {
         assert!(Rc::ptr_eq(eng, inner), "dse: a condition's events must belong to its simulation");
         count += 1;
-        let s = &inner.st().events[child as usize];
+        let s = inner.st().ev(child);
         if failed.is_none() && s.state == EvState::Processed {
             if s.ok {
                 done += 1;
@@ -103,9 +103,9 @@ pub(crate) fn new_condition<S: EventSet>(inner: &Rc<Inner>, set: &S, all: bool) 
     if let Some(e) = failed {
         inner.fail(ev, e);
     } else if count == 0 || if all { done == count } else { done > 0 } {
-        inner.trigger(ev, true);
+        inner.trigger_condition(ev);
     } else {
-        inner.st().events[ev as usize].aux = if all { count - done } else { 1 };
+        inner.st().ev(ev).aux = if all { count - done } else { 1 };
         set.each(|_, child| {
             if inner.state(child) != EvState::Processed {
                 inner.add_cond_waiter(child, ev);
@@ -163,16 +163,15 @@ macro_rules! condition {
             }
             #[inline]
             fn output(&self) -> S::$out {
-                let snap = self.inner.st().events[self.ev as usize].snap;
-                let _ = snap;
-                condition!(@read self, snap, $read)
+                condition!(@read self, $read)
             }
         }
 
         into_future!(impl[S: EventSet + Unpin] $name<S>);
     };
-    (@read $self:ident, $snap:ident, read_any) => { $self.set.read_any($snap) };
-    (@read $self:ident, $snap:ident, read_all) => { $self.set.read_all() };
+    // A condition that succeeded holds the processed-event count at its trigger.
+    (@read $self:ident, read_any) => { $self.set.read_any(unsafe { *$self.inner.st().ev($self.ev).value.get::<u64>() }) };
+    (@read $self:ident, read_all) => { $self.set.read_all() };
 }
 
 condition!(AnyOf, AnyOutput, read_any);
