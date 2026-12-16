@@ -450,3 +450,28 @@ clock        5.096  5.162   +1.3%  +0.2
 handoff      6.507  6.482   -0.4%  -0.5
 conditions  13.254 12.326   -7.0%  -3.8
 ```
+
+### Link free event slots through the slots (kept)
+
+Free event slots were a `Vec<u32>` stack: a pop and a push with length and
+capacity checks around every event's life. A free slot's `aux` (unused
+while free) now links to the next free slot, from `free_event` in the
+state. Micro `ev_alloc_free`: 5.85 ns to 4.63 ns.
+
+```text
+workload    before  after   delta     z
+clock        5.108  5.186   +1.5%  +0.8
+handoff      6.520  6.437   -1.3%  -1.1
+conditions  12.530 12.127   -3.2%  -2.6
+interrupts   6.649  6.706   +0.9%  +0.4
+bank         3.145  3.118   -0.9%  -1.1
+jobs         2.983  2.943   -1.3%  -1.4
+store        2.403  2.377   -1.1%  -0.5
+tank         2.456  2.393   -2.5%  -2.2
+```
+
+An ablation, not kept: a put served at once with nothing queued at the
+current time skipping its event entirely (correct only when awaited at
+once, as the store workload does) took store from 2.447 to 2.275 ms
+(-7.0%). That bounds what a cheaper served-at-once op could still win
+there for puts.

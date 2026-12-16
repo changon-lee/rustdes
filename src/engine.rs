@@ -213,7 +213,8 @@ pub(crate) struct State {
     procs: Vec<ProcSlot>,
     free_procs: Vec<u32>,
     events: Vec<EventSlot>,
-    free_events: Vec<u32>,
+    /// The first free event slot, or NONE; a free slot's `aux` links to the next.
+    free_event: u32,
     /// Overflow waiter lists (second and later waiters of an event), reused.
     lists: Vec<Vec<u64>>,
     free_lists: Vec<u32>,
@@ -341,7 +342,7 @@ impl Inner {
                 procs: Vec::new(),
                 free_procs: Vec::new(),
                 events: Vec::new(),
-                free_events: Vec::new(),
+                free_event: NONE,
                 lists: Vec::new(),
                 free_lists: Vec::new(),
                 current: NONE,
@@ -582,7 +583,9 @@ impl Inner {
     #[inline(always)]
     pub(crate) fn alloc_event(&self, kind: EvKind, refs: u32) -> u32 {
         let st = self.st();
-        if let Some(i) = st.free_events.pop() {
+        let i = st.free_event;
+        if i != NONE {
+            st.free_event = st.ev(i).aux;
             let s = st.ev(i);
             s.state = EvState::Pending;
             s.kind = kind;
@@ -662,7 +665,9 @@ impl Inner {
         s.state = EvState::Free;
         s.epoch = s.epoch.wrapping_add(1);
         s.waiter = NO_WAITER;
-        st.free_events.push(ev);
+        let next = st.free_event;
+        st.ev(ev).aux = next;
+        st.free_event = ev;
     }
 
     #[inline(never)]
@@ -677,7 +682,9 @@ impl Inner {
         if more != NONE {
             st.drop_list(ev);
         }
-        st.free_events.push(ev);
+        let next = st.free_event;
+        st.ev(ev).aux = next;
+        st.free_event = ev;
         drop(value); // may run user code: nothing borrowed from `st` is used after
     }
 
