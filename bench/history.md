@@ -176,3 +176,29 @@ jobs         3.916  3.834   -2.1%  -1.3
 store        3.170  3.005   -5.2%  -2.6
 tank         3.424  3.229   -5.7%  -3.8
 ```
+
+Checks on the run-aware refill, against the build above: filing a refilled
+bucket entry by entry, as before, costs clock +12%, interrupts +11%,
+conditions +5% (z -3.8, -3.0, -3.4 for the run-aware side); a variant
+that pushes single-entry runs without the slice copy changed nothing
+(within 1.4%, |z| < 1.2), so the simpler slice copy stays.
+
+### Queue pushes write entries field by field (kept)
+
+`Vec::push` built each 16-byte entry on the stack (an 8-byte and two 4-byte
+stores) and copied it with one 16-byte load, which store-to-load forwarding
+cannot serve from the smaller stores: a stall on every push (seen in the
+disassembly of `Event::succeed`). The queue now writes the three fields
+straight into the bucket, with the growth path out of line.
+
+```text
+workload    before  after   delta     z
+clock        5.482  5.454   -0.5%  -0.4
+handoff      7.548  7.249   -4.0%  -2.9
+conditions  15.252 15.085   -1.1%  -1.8
+interrupts   7.393  7.290   -1.4%  -0.8
+bank         3.915  3.842   -1.9%  -1.1
+jobs         3.809  3.774   -0.9%  -0.3
+store        2.995  2.998   +0.1%  -0.3
+tank         3.197  3.176   -0.7%  -0.7
+```

@@ -17,6 +17,31 @@ pub(crate) struct Entry {
     pub token: u32,
 }
 
+/// `v.push(e)`, writing the fields one by one. A plain push builds the entry
+/// on the stack and copies it with one 16-byte load, which the CPU cannot
+/// forward from the three smaller stores that built it: a stall per push.
+#[inline(always)]
+fn put(v: &mut Vec<Entry>, e: Entry) {
+    let n = v.len();
+    if n == v.capacity() {
+        grow(v);
+    }
+    // SAFETY: n < capacity.
+    unsafe {
+        let p = v.as_mut_ptr().add(n);
+        (&raw mut (*p).key).write(e.key);
+        (&raw mut (*p).target).write(e.target);
+        (&raw mut (*p).token).write(e.token);
+        v.set_len(n + 1);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn grow(v: &mut Vec<Entry>) {
+    v.reserve(1);
+}
+
 /// Map a time (never nan) to a u64 that sorts like the time. -0.0 maps like 0.0.
 #[inline(always)]
 pub(crate) fn key(t: f64) -> u64 {
@@ -219,10 +244,10 @@ impl Adaptive {
     fn file(&mut self, e: Entry) {
         let x = e.key ^ self.last;
         if x == 0 {
-            self.b0.push(e);
+            put(&mut self.b0, e);
         } else {
             let i = (63 - x.leading_zeros()) as usize & 63;
-            self.buckets[i].push(e);
+            put(&mut self.buckets[i], e);
             self.mins[i] = self.mins[i].min(e.key);
             self.mask |= 1 << i;
         }
@@ -235,7 +260,7 @@ impl Adaptive {
         if self.radix {
             self.file(e);
         } else if e.key == self.last {
-            self.b0.push(e);
+            put(&mut self.b0, e);
         } else {
             self.insert(e);
         }
@@ -257,7 +282,10 @@ impl Adaptive {
                 *p.add(i) = *p.add(i - 1);
                 i -= 1;
             }
-            *p.add(i) = e;
+            let q = p.add(i);
+            (&raw mut (*q).key).write(e.key);
+            (&raw mut (*q).target).write(e.target);
+            (&raw mut (*q).token).write(e.token);
             self.run.set_len(n + 1);
         }
     }
