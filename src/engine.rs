@@ -929,8 +929,15 @@ impl Inner {
     /// The outcome of a processed (or triggered) event: Ok, or a clone of its error.
     #[inline]
     pub(crate) fn outcome(&self, ev: u32) -> Result<(), Error> {
-        let s = self.st().ev(ev);
-        if s.ok { Ok(()) } else { Err(unsafe { s.value.get::<Error>() }.clone()) }
+        if self.st().ev(ev).ok { Ok(()) } else { Err(self.error_of(ev)) }
+    }
+
+    /// A clone of a failed event's error, out of line: the success path of
+    /// every wait inlines `outcome`.
+    #[cold]
+    #[inline(never)]
+    fn error_of(&self, ev: u32) -> Error {
+        unsafe { self.st().ev(ev).value.get::<Error>() }.clone()
     }
 
     // --- waiting --------------------------------------------------------------

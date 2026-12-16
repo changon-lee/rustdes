@@ -773,3 +773,24 @@ tank         2.061  2.048   -0.7%  -0.2
 
 The single-hack numbers were mostly placement noise: together these
 three bring handoff -0.3%.
+
+### Clone a failed wait's error out of line (kept)
+
+`outcome`, inlined into every wait's success path, cloned the error of a
+failed event inline: a match over the error kinds with `Rc` increments,
+in the middle of each process's poll. It now calls a cold function.
+
+```text
+workload    before  after   delta     z
+clock        4.474  4.409   -1.5%  -1.3
+handoff      5.970  5.869   -1.7%  -2.5
+conditions  10.392 10.190   -1.9%  -1.7
+interrupts   6.165  5.988   -2.9%  -1.5
+bank         3.033  2.952   -2.6%  -1.4
+jobs         2.876  2.853   -0.8%  -1.8
+store        1.943  1.968   +1.3%  +1.6
+tank         2.063  2.047   -0.8%  -0.4
+```
+
+A hint for what follows: cold code inlined into a poll costs even when it
+never runs.
