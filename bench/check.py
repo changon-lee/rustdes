@@ -3,7 +3,8 @@
     python bench/check.py [NAME]   # NAME: a build saved by ab.py --save; default: build now
 
 The expected (now, count, checksum) of each workload is SimPy's, as the last
-compare.py run printed it (bench/data/expected.json, written by --record).
+compare.py run printed it (bench/expected.json; --record FILE refreshes it
+from a saved compare.py output).
 compare.py stays the authority; this is the quick check between changes.
 """
 
