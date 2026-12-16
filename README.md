@@ -351,6 +351,19 @@ entries in front of the radix heap, lost on store, tank and bank (3.80, 4.01
 and 4.66 ms against 3.39, 3.62 and 4.03) and was dropped. Rebuild any variant
 with `--features queue-radix|queue-binary|queue-quad`.
 
+## Building on Windows with the GNU toolchain
+
+On `x86_64-pc-windows-gnu`, an older MinGW `gcc` earlier on `PATH` can be
+picked up as the linker and produce binaries that fail to start. If that
+happens, point Cargo at the linker that ships with the Rust toolchain in a
+local `.cargo/config.toml` (not committed, since the path is per machine):
+
+```toml
+[target.x86_64-pc-windows-gnu]
+linker = "<rustup home>/toolchains/stable-x86_64-pc-windows-gnu/lib/rustlib/x86_64-pc-windows-gnu/bin/self-contained/x86_64-w64-mingw32-gcc.exe"
+rustflags = ["-C", "target-feature=+crt-static"]
+```
+
 ## Benchmark
 
 Intel Core i5-10400, Windows 10, Python 3.9.2, SimPy 4.0.2, Rust 1.100.1
