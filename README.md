@@ -3,13 +3,13 @@
 Discrete-event simulation in Rust, with processes written as `async` blocks.
 It follows the semantics of `dse` (the earlier Cython library) and SimPy: same
 event order, same results. On the eight benchmark workloads below it runs
-68x to 115x faster than SimPy 4.0.2 (three of eight at or near 100x), with
-results that match SimPy bit for bit.
+108x to 164x faster than SimPy 4.0.2 (wait style), with results that match
+SimPy bit for bit.
 
 The library has no dependencies. Every example below runs as a doctest.
 
 ```text
-cargo test --release      # 114 tests, plus the 9 README examples as doctests
+cargo test --release      # 129 tests, plus the 9 README examples as doctests
 python bench/compare.py   # SimPy vs dse-rs on eight workloads (needs simpy 4.0.2)
 ```
 
@@ -315,14 +315,20 @@ makes dse-rs differ, or where the choice is worth knowing.
   process lives in a slab slot (`u32` index) with a token that every new wait
   bumps; queue entries and event waiters carry the token they were made with,
   so a cancelled wait goes stale without being removed. Future memory is
-  pooled by size class.
+  carved in order from chunks and reused by size class. A poll uses the
+  System V calling convention on x86-64 (`extern "sysv64-unwind"`), as does
+  every engine function between the public API and a poll: on Windows it
+  leaves nine scratch registers instead of seven, so a resume saves fewer.
 - Events live in a second slab with a type-erased inline value, a reference
   count, an epoch for staleness, and their waiters. Typed handles (`Event<T>`,
   `Process<T>`, requests, puts, gets) hold the index.
 - A queue entry is a 16-byte `Copy` struct: the time as an order-preserving
-  `u64`, a target (kind and index) and a token. The queue is a monotone radix
-  heap whose buckets keep push order, so equal times pop in FIFO order without
-  a sequence number.
+  `u64`, a target (kind and index) and a token. The queue keeps the entries
+  at the current time in a FIFO of 8-byte words (the time is the queue's),
+  up to 48 later entries in a sorted run, and more in a monotone radix heap
+  whose buckets keep push order, so equal times pop in FIFO order without a
+  sequence number. The run loop prefetches what the next entry will touch:
+  its process slot and future, or its event slot and the waiter's future.
 - `any_of` and `all_of` take tuples (typed per element, so values need no
   downcast) or a `Vec`. A condition records the processed-event count when it
   triggers, which fixes its value as SimPy's does.
@@ -361,44 +367,44 @@ the SimPy code does.
 ```text
 workload    side              median ms    min ms    max ms  vs SimPy
 ---------------------------------------------------------------------
-clock       simpy                604.93    585.57    714.11      1.0x
-clock       dse-rs wait            6.22      5.89      9.53     97.3x
-clock       dse-rs timeout        13.00     12.70     16.46     46.5x
+clock       simpy                606.84    590.26    621.68      1.0x
+clock       dse-rs wait            3.80      3.68      4.06    159.8x
+clock       dse-rs timeout         7.35      7.16      7.53     82.5x
             1000 processes x 300 waits; every sample returned (now, count, checksum) = (480.0000000000025, 1000, 389910.0)
 
-handoff     simpy                564.94    558.32    611.95      1.0x
-handoff     dse-rs wait            8.33      8.19      8.68     67.8x
-handoff     dse-rs timeout        11.11     10.74     11.31     50.8x
+handoff     simpy                572.52    568.10    577.84      1.0x
+handoff     dse-rs wait            5.30      5.16      5.58    108.0x
+handoff     dse-rs timeout         6.96      6.78      7.34     82.3x
             200 pairs x 750 events; every sample returned (now, count, checksum) = (750, 200, 56175000)
 
-conditions  simpy               1284.65   1261.26   1379.86      1.0x
-conditions  dse-rs wait           18.27     17.78     18.64     70.3x
-conditions  dse-rs timeout        21.61     21.13     22.04     59.4x
+conditions  simpy               1290.77   1267.63   1359.91      1.0x
+conditions  dse-rs wait            9.40      9.24      9.82    137.3x
+conditions  dse-rs timeout        11.09     10.73     16.09    116.4x
             500 pairs x 200 any_of races; every sample returned (now, count, checksum) = (190.45, 50000, 50000)
 
-interrupts  simpy                875.31    867.19    950.64      1.0x
-interrupts  dse-rs wait            7.73      7.46      7.92    113.2x
-interrupts  dse-rs timeout        14.85     14.66     15.42     58.9x
+interrupts  simpy                901.18    876.65    960.38      1.0x
+interrupts  dse-rs wait            5.93      5.48      8.82    151.8x
+interrupts  dse-rs timeout        10.73     10.34     12.36     84.0x
             500 pairs x 200 interrupts; every sample returned (now, count, checksum) = (299, 500, 100000)
 
-bank        simpy                343.60    337.78    355.37      1.0x
-bank        dse-rs wait            4.07      3.84      4.40     84.3x
-bank        dse-rs timeout         4.75      4.62      7.13     72.4x
+bank        simpy                350.05    331.96    379.99      1.0x
+bank        dse-rs wait            3.00      2.90      4.17    116.8x
+bank        dse-rs timeout         3.34      3.32      4.60    104.8x
             10 branches x 2000 customers, 3 tellers; every sample returned (now, count, checksum) = (2057.404100851858, 20000, 149339.8871535348)
 
-jobs        simpy                452.73    449.87    467.12      1.0x
-jobs        dse-rs wait            3.95      3.84      4.04    114.7x
-jobs        dse-rs timeout         4.78      4.56      4.99     94.8x
+jobs        simpy                453.13    440.29    463.74      1.0x
+jobs        dse-rs wait            2.77      2.71      2.87    163.7x
+jobs        dse-rs timeout         3.27      3.16      3.30    138.4x
             20000 jobs, 3 priorities, 2 preemptive slots; every sample returned (now, count, checksum) = (20098.42711330416, 2459, 200786151.20259252)
 
-store       simpy                233.67    227.37    238.51      1.0x
-store       dse-rs wait            3.33      3.24      3.39     70.1x
-store       dse-rs timeout         3.97      3.93      4.12     58.9x
+store       simpy                233.17    222.51    259.55      1.0x
+store       dse-rs wait            1.94      1.93      2.04    120.3x
+store       dse-rs timeout         2.41      2.33      2.48     96.6x
             10 producers x 2000 items, 10 consumers, capacity 5; every sample returned (now, count, checksum) = (2152.2642709308266, 20000, 20926318.34258954)
 
-tank        simpy                239.20    236.26    308.36      1.0x
-tank        dse-rs wait            3.44      3.36      3.55     69.5x
-tank        dse-rs timeout         4.38      4.06      6.40     54.7x
+tank        simpy                237.22    232.75    260.87      1.0x
+tank        dse-rs wait            2.02      1.96      2.24    117.3x
+tank        dse-rs timeout         2.49      2.40      3.77     95.2x
             10 + 10 pumps x 2000 amounts; every sample returned (now, count, checksum) = (2215.181048479654, 19990, 21372559.95436126)
 ```
 
@@ -410,38 +416,42 @@ skipped.
 
 ### Where the time goes (wait style)
 
-The goal was 100x on every workload. Clock is at 97x and interrupts and jobs
-pass. Handoff, conditions, bank, store and tank fall short, at 68x to 84x.
-Per unit, from the medians above, with the profile (`bench/profile.py`)
-behind each limiter:
+Every workload runs at 108x or more in the table above, and was at 105x or
+more in each of two separate runs (`bench/history.md` has both). Per unit,
+from the medians above, with the profile (`bench/profile.py`) behind each
+limiter:
 
-- clock, 20.7 ns per wait: one queue pop and push and one resume. The queue
-  alone costs 13 ns per pop and push on this shape (2.3 bucket moves per
-  entry with seven interleaved delays); the run loop is about 50 instructions
-  per wake, plus the poll. Limiter: radix moves and the poll itself.
-- handoff, 56 ns per round: two resumes, two queue entries (one at the
-  current time, which is cheap) and one event created, cloned, triggered,
-  processed and freed. Limiter: the event's bookkeeping and the second
-  resume. The working set is small (a larger event slot changes it by 1%).
-- conditions, 183 ns per race: three events (served, timeout, condition),
-  four queue entries, two or three resumes. Limiter: events per race, then
-  memory: the same races over 5 to 50 pairs instead of 500 cost 152 ns, and
-  a 64-byte larger event slot costs 10%.
-- interrupts, 77 ns per interrupt: detach (a token bump), a queued delivery,
-  a resume and a new wait; the 100,000 cancelled waits are popped and skipped
-  later.
-- bank, 204 ns per customer, and jobs, 198 ns per job: a spawn (pooled
-  future memory, a process slot, an event), a request, two waits, a release
-  and the end of the process. Jobs adds preemption.
-- store, 167 ns per item: four resumes, four queue entries (two at scattered
-  times) and two events. Limiter: the queue with few entries at scattered
-  times costs 21 to 30 ns per pop and push (a refill on almost every pop, with
-  branches that depend on the data), against 13 ns on clock's shape.
-- tank, 86 ns per amount: two resumes, two queue entries (one at a scattered
-  time) and one event. Same limiter as store.
+- clock, 12.7 ns per wait: one queue pop and push and one resume. Limiter:
+  the run loop and the poll (35% and 45% of samples); radix refills take 7%.
+- handoff, 35.3 ns per round: two resumes, two queue entries (one at the
+  current time) and one event created, cloned, triggered, processed and
+  freed. The closest margin. Limiter: the two resumes, and first touches of
+  event slots and the user's `Rc` boxes that left L1: 200 pairs are about
+  90 KB of futures, slots and boxes. A stand-in engine with dse's features
+  (`examples/micro.rs`, `lad_all`) takes 37.8 ns per round and dse's own
+  probe of this shape (`event_ping`) 36.1 ns; the same stand-in with counted
+  handles and nothing else takes 30.1 ns, a bare one 23.2 ns.
+- conditions, 94 ns per race: three events (served, timeout, condition),
+  four queue entries, two or three resumes. Limiter: events per race (the
+  condition's build and the timeout take 13% of samples) and memory.
+- interrupts, 59 ns per interrupt: detach (a token bump), a queued delivery,
+  a resume and a new wait. Limiter: the 100,000 cancelled waits stay queued
+  until their time; about 20% of samples are the allocator and `memmove`
+  growing radix buckets to 3.9 MB per run.
+- bank, 150 ns per customer, and jobs, 139 ns per job: a spawn (a pooled
+  future block, a process slot, an event), a request, two waits, a release
+  and the end of the process. Limiter: the resource's bookkeeping (request,
+  grant and release are 24% of bank's samples and 17% of jobs' in the
+  release alone).
+- store, 97 ns per item, and tank, 50 ns per amount: resumes, puts and gets
+  served at once where nothing waits, and few queue entries at scattered
+  times (the sorted run). Limiter: the polls (65-70% of samples) and the
+  store's or container's serve (6-9%).
 
-What did not help is recorded in `bench/history.md`: a sorted run in front of
-the radix heap, fat LTO, and in-place refills.
+What did not help is recorded in `bench/history.md`, with numbers: among
+others a sorted run of 64 in front of the radix heap, fat LTO, in-place
+refills, pre-sized vectors, a 32-byte process slot, and a thread-local
+engine pointer.
 
 ## Tools
 
@@ -450,7 +460,17 @@ the radix heap, fat LTO, and in-place refills.
   identical `(now, count, checksum)` or the script exits.
 - `bench/quick.py`: Rust-only timings against the last SimPy medians, with
   `--features` for queue variants or `count-allocs`.
+- `bench/ab.py`: interleaved A/B timing of two builds (`--save NAME` keeps a
+  build in `target/ab`), with a rank-sum score; every kept change in
+  `bench/history.md` was measured with it.
+- `bench/check.py NAME`: a saved build's results against
+  `bench/expected.json`.
 - `bench/profile.py`: a flat profile on Windows. A helper thread samples the
   bench's instruction pointer every ~20 us; `llvm-nm` (rustup component
-  `llvm-tools`) maps samples to functions.
-- `bench/history.md`: the baseline and final tables.
+  `llvm-tools`) maps samples to functions. `--addr FUNC` lists the hottest
+  addresses, `--annotate FUNC` the disassembly with each instruction's share.
+- `bench/stalls.py`: likely store-forwarding stalls in the bench binary.
+- `examples/micro.rs`: engine micro-costs per unit, and a stand-in handoff
+  engine with dse's features switched on one at a time.
+- `bench/history.md`: the baseline and final tables, and every change tried
+  with its numbers.

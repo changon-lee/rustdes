@@ -1030,3 +1030,119 @@ jobs         2.812  2.814   +0.1%  +0.1
 store        1.972  1.963   -0.5%  -0.8
 tank         2.059  2.039   -1.0%  -2.4
 ```
+
+## Final, second round
+
+Two separate runs of `python bench/compare.py` on commit `d42e145`, the
+ninth and last line of each block the workload's description. The bar was
+105x for every workload's wait style in both runs.
+
+Run 1:
+
+```text
+workload    side              median ms    min ms    max ms  vs SimPy
+---------------------------------------------------------------------
+clock       simpy                665.52    600.46    707.08      1.0x
+clock       dse-rs wait            3.84      3.69      3.99    173.3x
+clock       dse-rs timeout         7.57      7.42      8.69     87.9x
+            1000 processes x 300 waits; every sample returned (now, count, checksum) = (480.0000000000025, 1000, 389910.0)
+
+handoff     simpy                596.05    562.04    642.19      1.0x
+handoff     dse-rs wait            5.39      5.28      5.54    110.6x
+handoff     dse-rs timeout         7.05      7.00      7.21     84.5x
+            200 pairs x 750 events; every sample returned (now, count, checksum) = (750, 200, 56175000)
+
+conditions  simpy               1301.73   1257.11   1392.64      1.0x
+conditions  dse-rs wait            9.42      9.33     10.71    138.2x
+conditions  dse-rs timeout        11.01     10.68     11.50    118.2x
+            500 pairs x 200 any_of races; every sample returned (now, count, checksum) = (190.45, 50000, 50000)
+
+interrupts  simpy                893.49    879.20   1005.13      1.0x
+interrupts  dse-rs wait            5.67      5.29      5.84    157.7x
+interrupts  dse-rs timeout        10.48      9.91     11.44     85.3x
+            500 pairs x 200 interrupts; every sample returned (now, count, checksum) = (299, 500, 100000)
+
+bank        simpy                347.17    335.40    352.33      1.0x
+bank        dse-rs wait            2.93      2.83      2.97    118.5x
+bank        dse-rs timeout         3.39      3.26      4.52    102.5x
+            10 branches x 2000 customers, 3 tellers; every sample returned (now, count, checksum) = (2057.404100851858, 20000, 149339.8871535348)
+
+jobs        simpy                465.57    448.61    477.81      1.0x
+jobs        dse-rs wait            2.78      2.72      2.88    167.6x
+jobs        dse-rs timeout         3.25      3.15      3.36    143.0x
+            20000 jobs, 3 priorities, 2 preemptive slots; every sample returned (now, count, checksum) = (20098.42711330416, 2459, 200786151.20259252)
+
+store       simpy                238.23    232.70    245.15      1.0x
+store       dse-rs wait            1.97      1.95      2.96    120.7x
+store       dse-rs timeout         2.38      2.33      3.30    100.0x
+            10 producers x 2000 items, 10 consumers, capacity 5; every sample returned (now, count, checksum) = (2152.2642709308266, 20000, 20926318.34258954)
+
+tank        simpy                242.52    235.79    247.52      1.0x
+tank        dse-rs wait            2.10      1.97      2.26    115.3x
+tank        dse-rs timeout         2.50      2.41      2.61     97.1x
+            10 + 10 pumps x 2000 amounts; every sample returned (now, count, checksum) = (2215.181048479654, 19990, 21372559.95436126)
+```
+
+Run 2 (the README's table):
+
+```text
+workload    side              median ms    min ms    max ms  vs SimPy
+---------------------------------------------------------------------
+clock       simpy                606.84    590.26    621.68      1.0x
+clock       dse-rs wait            3.80      3.68      4.06    159.8x
+clock       dse-rs timeout         7.35      7.16      7.53     82.5x
+            1000 processes x 300 waits; every sample returned (now, count, checksum) = (480.0000000000025, 1000, 389910.0)
+
+handoff     simpy                572.52    568.10    577.84      1.0x
+handoff     dse-rs wait            5.30      5.16      5.58    108.0x
+handoff     dse-rs timeout         6.96      6.78      7.34     82.3x
+            200 pairs x 750 events; every sample returned (now, count, checksum) = (750, 200, 56175000)
+
+conditions  simpy               1290.77   1267.63   1359.91      1.0x
+conditions  dse-rs wait            9.40      9.24      9.82    137.3x
+conditions  dse-rs timeout        11.09     10.73     16.09    116.4x
+            500 pairs x 200 any_of races; every sample returned (now, count, checksum) = (190.45, 50000, 50000)
+
+interrupts  simpy                901.18    876.65    960.38      1.0x
+interrupts  dse-rs wait            5.93      5.48      8.82    151.8x
+interrupts  dse-rs timeout        10.73     10.34     12.36     84.0x
+            500 pairs x 200 interrupts; every sample returned (now, count, checksum) = (299, 500, 100000)
+
+bank        simpy                350.05    331.96    379.99      1.0x
+bank        dse-rs wait            3.00      2.90      4.17    116.8x
+bank        dse-rs timeout         3.34      3.32      4.60    104.8x
+            10 branches x 2000 customers, 3 tellers; every sample returned (now, count, checksum) = (2057.404100851858, 20000, 149339.8871535348)
+
+jobs        simpy                453.13    440.29    463.74      1.0x
+jobs        dse-rs wait            2.77      2.71      2.87    163.7x
+jobs        dse-rs timeout         3.27      3.16      3.30    138.4x
+            20000 jobs, 3 priorities, 2 preemptive slots; every sample returned (now, count, checksum) = (20098.42711330416, 2459, 200786151.20259252)
+
+store       simpy                233.17    222.51    259.55      1.0x
+store       dse-rs wait            1.94      1.93      2.04    120.3x
+store       dse-rs timeout         2.41      2.33      2.48     96.6x
+            10 producers x 2000 items, 10 consumers, capacity 5; every sample returned (now, count, checksum) = (2152.2642709308266, 20000, 20926318.34258954)
+
+tank        simpy                237.22    232.75    260.87      1.0x
+tank        dse-rs wait            2.02      1.96      2.24    117.3x
+tank        dse-rs timeout         2.49      2.40      3.77     95.2x
+            10 + 10 pumps x 2000 amounts; every sample returned (now, count, checksum) = (2215.181048479654, 19990, 21372559.95436126)
+```
+
+Wait style against the first round's final table (`## Final` above):
+
+```text
+workload    before ms   x SimPy   run 1 ms  x SimPy   run 2 ms  x SimPy
+clock            6.22     97.3       3.84    173.3       3.80    159.8
+handoff          8.33     67.8       5.39    110.6       5.30    108.0
+conditions      18.27     70.3       9.42    138.2       9.40    137.3
+interrupts       7.73    113.2       5.67    157.7       5.93    151.8
+bank             4.07     84.3       2.93    118.5       3.00    116.8
+jobs             3.95    114.7       2.78    167.6       2.77    163.7
+store            3.33     70.1       1.97    120.7       1.94    120.3
+tank             3.44     69.5       2.10    115.3       2.02    117.3
+```
+
+Handoff has the least margin: its SimPy median moved between 565 and 596 ms
+across this round's runs, so 5.30-5.39 ms is 105x at worst and 110x at best.
+
