@@ -180,7 +180,7 @@ impl Sim {
     ///
     /// # Panics
     /// If `delay` is negative or nan.
-    #[inline]
+    #[inline(always)]
     pub fn timeout(&self, delay: f64) -> Event<()> {
         self.timeout_with(delay, ())
     }

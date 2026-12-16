@@ -432,3 +432,21 @@ jobs         3.145  3.014   -4.2%  -2.7
 store        2.417  2.392   -1.0%  -0.7
 tank         2.448  2.426   -0.9%  +0.2
 ```
+
+### Build a condition in one cheap pass when no child is processed (kept)
+
+`new_condition` walked its children twice through an out-of-line closure
+that also handled already-processed and failed children (cloning an
+`Error`), and `Sim::timeout` was an out-of-line call. Now the first pass
+only counts the children, checks they belong to the simulation, and notes
+whether any is processed; when none is (the usual case) the second pass
+registers the condition on each. Anything else goes to an out-of-line
+`decide_condition` with the old logic. `Sim::timeout` is
+`#[inline(always)]`.
+
+```text
+workload    before  after   delta     z
+clock        5.096  5.162   +1.3%  +0.2
+handoff      6.507  6.482   -0.4%  -0.5
+conditions  13.254 12.326   -7.0%  -3.8
+```

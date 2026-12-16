@@ -82,14 +82,40 @@ impl<W: Waitable> EventSet for Vec<W> {
 }
 
 /// Build the condition's event: trigger it now if its outcome is already
-/// decided, else register it on the children still to come.
+/// decided, else register it on the children still to come. The usual case,
+/// no child processed yet, registers on every child; the rest is out of line.
 #[inline]
 pub(crate) fn new_condition<S: EventSet>(inner: &Rc<Inner>, set: &S, all: bool) -> u32 {
     let ev = inner.alloc_event(if all { EvKind::AllOf } else { EvKind::AnyOf }, 1);
+    let (mut count, mut processed) = (0u32, false);
+    set.each(|eng, child| {
+        if !Rc::ptr_eq(eng, inner) {
+            foreign_event();
+        }
+        count += 1;
+        processed |= inner.state(child) == EvState::Processed;
+    });
+    if processed || count == 0 {
+        decide_condition(inner, set, all, ev);
+    } else {
+        inner.st().ev(ev).aux = if all { count } else { 1 };
+        set.each(|_, child| inner.add_cond_waiter(child, ev));
+    }
+    ev
+}
+
+#[cold]
+#[inline(never)]
+fn foreign_event() -> ! {
+    panic!("dse: a condition's events must belong to its simulation")
+}
+
+/// `new_condition` when a child was already processed, or there is none.
+#[inline(never)]
+fn decide_condition<S: EventSet>(inner: &Rc<Inner>, set: &S, all: bool, ev: u32) {
     let (mut count, mut done) = (0u32, 0u32);
     let mut failed: Option<Error> = None;
-    set.each(|eng, child| {
-        assert!(Rc::ptr_eq(eng, inner), "dse: a condition's events must belong to its simulation");
+    set.each(|_, child| {
         count += 1;
         let s = inner.st().ev(child);
         if failed.is_none() && s.state == EvState::Processed {
@@ -112,7 +138,6 @@ pub(crate) fn new_condition<S: EventSet>(inner: &Rc<Inner>, set: &S, all: bool) 
             }
         });
     }
-    ev
 }
 
 /// Succeeds when any of its events succeeded, with `Some(value)` for each event
