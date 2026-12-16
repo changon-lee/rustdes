@@ -321,3 +321,24 @@ jobs         3.417  3.210   -6.1%  -3.5
 store        2.628  2.417   -8.1%  -3.7
 tank         2.595  2.408   -7.2%  -3.8
 ```
+
+### Inline an event's succeed and handle drop (kept)
+
+`Event::succeed` and the drop of an `Event` handle were out-of-line calls
+(each saving eight registers), because the inlined queue push and slot free
+made them look big. `succeed` is now `#[inline(always)]` (the engine's
+`succeed`, with the push, stays out of line: forcing it inline too cost
+handoff +3.1%, z +2.6), and a handle's drop calls `release_handle`, which
+decrements inline and frees out of line, so the drop glue inlines.
+
+```text
+workload    before  after   delta     z
+clock        5.575  5.550   -0.5%  -1.3
+handoff      7.238  6.912   -4.5%  -2.6
+conditions  13.947 13.766   -1.3%  -1.2
+interrupts   7.250  7.488   +3.3%  +1.1
+bank         3.373  3.355   -0.5%  -0.7
+jobs         3.207  3.248   +1.3%  +1.7
+store        2.462  2.454   -0.3%  -1.0
+tank         2.400  2.392   -0.3%  -0.2
+```

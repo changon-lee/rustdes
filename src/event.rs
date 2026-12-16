@@ -135,6 +135,7 @@ impl<T: 'static> Event<T> {
     ///
     /// # Panics
     /// If the event was already triggered.
+    #[inline(always)]
     pub fn succeed(&self, value: T) {
         assert!(self.inner.state(self.ev) == EvState::Pending, "dse: the event was already triggered");
         self.inner.succeed(self.ev, value);
@@ -168,6 +169,7 @@ impl<T: 'static> Event<T> {
 }
 
 impl<T> Clone for Event<T> {
+    #[inline]
     fn clone(&self) -> Self {
         self.inner.retain(self.ev);
         Event { inner: self.inner.clone(), ev: self.ev, _t: PhantomData }
@@ -175,8 +177,9 @@ impl<T> Clone for Event<T> {
 }
 
 impl<T> Drop for Event<T> {
+    #[inline(always)]
     fn drop(&mut self) {
-        self.inner.release(self.ev);
+        self.inner.release_handle(self.ev);
     }
 }
 

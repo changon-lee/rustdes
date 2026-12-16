@@ -585,6 +585,22 @@ impl Inner {
         self.st().ev(ev).refs += 1;
     }
 
+    /// Drop a handle's reference, freeing the slot (out of line) at zero:
+    /// small enough for a handle's drop to inline where it is dropped.
+    #[inline(always)]
+    pub(crate) fn release_handle(&self, ev: u32) {
+        let s = self.st().ev(ev);
+        s.refs -= 1;
+        if s.refs == 0 {
+            self.free_event_outlined(ev);
+        }
+    }
+
+    #[inline(never)]
+    fn free_event_outlined(&self, ev: u32) {
+        self.free_event(ev);
+    }
+
     /// Drop one reference; free the slot at zero.
     #[inline(always)]
     pub(crate) fn release(&self, ev: u32) {
