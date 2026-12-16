@@ -200,7 +200,14 @@ impl<T: 'static> Shared<T> {
             c.puts.retain(|op| live(inner, op.ev, op.epoch));
             c.dead_puts = 0;
         }
-        c.puts.push_back(PutOp { ev, epoch, key: queue::key(priority), item });
+        let key = queue::key(priority);
+        if c.puts.is_empty() && c.len() < c.capacity {
+            // Served at once, exactly as serve() would take it from the queue.
+            c.add(item, key);
+            self.inner.trigger(ev, true);
+        } else {
+            c.puts.push_back(PutOp { ev, epoch, key, item });
+        }
         c.serve(&self.inner);
         drop(c);
         Put { sh: self.clone(), ev }
@@ -215,7 +222,14 @@ impl<T: 'static> Shared<T> {
             c.gets.retain(|op| live(inner, op.ev, op.epoch));
             c.dead_gets = 0;
         }
-        c.gets.push_back(GetOp { ev, epoch, filter });
+        if filter.is_none() && c.gets.is_empty() && c.len() > 0 && !matches!(c.items, Items::Filter(_)) {
+            // Served at once, exactly as serve() would: no waiting put can be
+            // ahead of it, since puts wait only while the store is full.
+            let item = c.take();
+            self.inner.succeed(ev, item);
+        } else {
+            c.gets.push_back(GetOp { ev, epoch, filter });
+        }
         c.serve(&self.inner);
         drop(c);
         Get { sh: self.clone(), ev }

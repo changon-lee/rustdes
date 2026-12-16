@@ -100,8 +100,19 @@ impl Shared {
         let ev = self.inner.alloc_event(EvKind::Plain, 1);
         let epoch = self.inner.st().events[ev as usize].epoch;
         let mut c = self.core.borrow_mut();
-        let side = if get { &mut c.gets } else { &mut c.puts };
-        side.push(Op { ev, epoch, amount }, &self.inner);
+        let c = &mut *c;
+        let (side, fits) = if get {
+            (&mut c.gets, amount <= c.level)
+        } else {
+            (&mut c.puts, c.level + amount <= c.capacity)
+        };
+        if side.ops.is_empty() && fits {
+            // Served at once, exactly as serve() would take it from the queue.
+            c.level += if get { -amount } else { amount };
+            self.inner.trigger(ev, true);
+        } else {
+            side.push(Op { ev, epoch, amount }, &self.inner);
+        }
         c.serve(&self.inner);
         ev
     }
