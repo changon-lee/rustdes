@@ -228,6 +228,7 @@ mod floor {
     struct Slot {
         value: u64,
         waiter: u32,
+        refs: u32,
         fired: bool,
     }
 
@@ -256,10 +257,11 @@ mod floor {
                     let s = &mut self.slots()[i as usize];
                     s.waiter = u32::MAX;
                     s.fired = false;
+                    s.refs = 1;
                     i
                 }
                 None => {
-                    self.slots().push(Slot { value: 0, waiter: u32::MAX, fired: false });
+                    self.slots().push(Slot { value: 0, waiter: u32::MAX, refs: 1, fired: false });
                     self.slots().len() as u32 - 1
                 }
             }
@@ -270,6 +272,24 @@ mod floor {
         fn succeed(&self, i: u32, v: u64) {
             self.slots()[i as usize].value = v;
             self.q().0.push(FIRE | i);
+        }
+    }
+
+    /// A counted handle to a slot, as `dse::Event` is.
+    struct H<'a>(&'a Ex, u32);
+    impl Clone for H<'_> {
+        fn clone(&self) -> Self {
+            self.0.slots()[self.1 as usize].refs += 1;
+            H(self.0, self.1)
+        }
+    }
+    impl Drop for H<'_> {
+        fn drop(&mut self) {
+            let s = &mut self.0.slots()[self.1 as usize];
+            s.refs -= 1;
+            if s.refs == 0 {
+                self.0.release(self.1);
+            }
         }
     }
 
@@ -367,12 +387,382 @@ mod floor {
         std::hint::black_box(total.get());
         (pairs * rounds) as u64
     }
+
+    pub fn handoff_rc(pairs: usize, rounds: usize) -> u64 {
+        let ex = Rc::new(Ex {
+            now_q: UnsafeCell::new((Vec::new(), 0)),
+            later_q: UnsafeCell::new(Vec::new()),
+            slots: UnsafeCell::new(Vec::new()),
+            free: UnsafeCell::new(Vec::new()),
+            current: Cell::new(0),
+            now: Cell::new(0.0),
+        });
+        let mut tasks: Vec<Pin<Box<dyn Future<Output = ()>>>> = Vec::new();
+        let total = Rc::new(Cell::new(0u64));
+        for _ in 0..pairs {
+            let slot: Rc<std::cell::RefCell<Option<H<'static>>>> = Rc::new(std::cell::RefCell::new(None));
+            let (e, b, t) = (ex.clone(), slot.clone(), total.clone());
+            tasks.push(Box::pin(async move {
+                let mut sum = 0;
+                let ex: &'static Ex = unsafe { &*Rc::as_ptr(&e) };
+                for _ in 0..rounds {
+                    let ev = H(ex, ex.alloc());
+                    *b.borrow_mut() = Some(ev.clone());
+                    sum += EvWait(ex, ev.1, false).await;
+                }
+                t.set(t.get() + sum);
+            }));
+            let (e, b) = (ex.clone(), slot);
+            tasks.push(Box::pin(async move {
+                for k in 0..rounds as u64 {
+                    Sleep1(&e, false).await;
+                    let i = b.borrow().as_ref().unwrap().1;
+                    e.slots()[i as usize].refs += 1;
+                    e.succeed(i, k);
+                }
+            }));
+        }
+        for i in 0..tasks.len() as u32 {
+            ex.q().0.push(i);
+        }
+        let mut cx = Context::from_waker(Waker::noop());
+        loop {
+            let q = ex.q();
+            if q.1 == q.0.len() {
+                let later = unsafe { &mut *ex.later_q.get() };
+                if later.is_empty() {
+                    break;
+                }
+                q.0.clear();
+                q.1 = 0;
+                std::mem::swap(&mut q.0, later);
+                ex.now.set(ex.now.get() + 1.0);
+            }
+            let q = ex.q();
+            let x = q.0[q.1];
+            q.1 += 1;
+            if x & FIRE != 0 {
+                let i = (x & !FIRE) as usize;
+                let s = &mut ex.slots()[i];
+                s.fired = true;
+                let pid = s.waiter;
+                if pid != u32::MAX {
+                    ex.current.set(pid);
+                    let _ = tasks[pid as usize].as_mut().poll(&mut cx);
+                }
+                let s = &mut ex.slots()[i];
+                s.refs -= 1;
+                if s.refs == 0 {
+                    ex.release(i as u32);
+                }
+            } else {
+                ex.current.set(x);
+                let _ = tasks[x as usize].as_mut().poll(&mut cx);
+            }
+        }
+        std::hint::black_box(total.get());
+        (pairs * rounds) as u64
+    }
+}
+
+/// A stand-in engine for handoff with dse's features switched on one at a
+/// time, to price each against `floor_rc`: RES (waits return `Result` with
+/// dse's `Error`, bodies use `?`), TOK (process tokens bumped per wait and
+/// checked per wake), WIDE (16-byte entries carrying the time, the clock set
+/// per pop), SLOT (64-byte event slots with a state, ok flag, value tag and
+/// stamp).
+mod ladder {
+    use std::cell::{Cell, RefCell, UnsafeCell};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::rc::Rc;
+    use std::task::{Context, Poll, Waker};
+
+    use dse::Error;
+
+    const FIRE: u32 = 1 << 31;
+
+    #[repr(C, align(64))]
+    struct Slot {
+        value: u64,
+        tag: usize,
+        waiter: u64,
+        stamp: u64,
+        refs: u32,
+        epoch: u32,
+        state: u8,
+        ok: bool,
+    }
+
+    #[derive(Clone, Copy)]
+    struct Entry {
+        key: u64,
+        target: u32,
+        token: u32,
+    }
+
+    pub struct Ex {
+        now_q: UnsafeCell<(Vec<Entry>, usize)>,
+        later_q: UnsafeCell<Vec<Entry>>,
+        slots: UnsafeCell<Vec<Slot>>,
+        free: UnsafeCell<Vec<u32>>,
+        tokens: UnsafeCell<Vec<u32>>,
+        current: Cell<u32>,
+        now: Cell<f64>,
+        now_key: Cell<u64>,
+        stamp: Cell<u64>,
+    }
+
+    impl Ex {
+        #[allow(clippy::mut_from_ref)]
+        fn q(&self) -> &mut (Vec<Entry>, usize) {
+            unsafe { &mut *self.now_q.get() }
+        }
+        #[allow(clippy::mut_from_ref)]
+        fn slots(&self) -> &mut Vec<Slot> {
+            unsafe { &mut *self.slots.get() }
+        }
+        #[allow(clippy::mut_from_ref)]
+        fn tokens(&self) -> &mut Vec<u32> {
+            unsafe { &mut *self.tokens.get() }
+        }
+        fn alloc(&self) -> u32 {
+            let free = unsafe { &mut *self.free.get() };
+            match free.pop() {
+                Some(i) => {
+                    let s = &mut self.slots()[i as usize];
+                    s.waiter = u64::MAX;
+                    s.state = 0;
+                    s.ok = false;
+                    s.refs = 1;
+                    i
+                }
+                None => {
+                    self.slots().push(Slot { value: 0, tag: 0, waiter: u64::MAX, stamp: 0, refs: 1, epoch: 0, state: 0, ok: false });
+                    self.slots().len() as u32 - 1
+                }
+            }
+        }
+        fn release<const F: u32>(&self, i: u32) {
+            if F & 64 != 0 {
+                let s = &mut self.slots()[i as usize];
+                s.tag = 0;
+                s.epoch += 1;
+            }
+            unsafe { &mut *self.free.get() }.push(i);
+        }
+        fn token<const F: u32>(&self, pid: u32) -> u32 {
+            if F & 2 != 0 {
+                let t = &mut self.tokens()[pid as usize];
+                *t = t.wrapping_add(1);
+                *t
+            } else {
+                0
+            }
+        }
+        fn later<const F: u32>(&self, target: u32, token: u32, delay: f64) {
+            let key = if F & 4 != 0 { (self.now.get() + delay).to_bits() } else { 0 };
+            unsafe { &mut *self.later_q.get() }.push(Entry { key, target, token });
+        }
+        fn succeed<const F: u32>(&self, i: u32, v: u64) {
+            let s = &mut self.slots()[i as usize];
+            if F & 8 != 0 {
+                assert!(s.state == 0);
+            }
+            if F & 16 != 0 {
+                s.state = 1;
+                s.ok = true;
+                s.tag = 1;
+            }
+            s.value = v;
+            s.refs += 1;
+            let key = self.now_key.get();
+            self.q().0.push(Entry { key, target: FIRE | i, token: 0 });
+        }
+    }
+
+    struct H(&'static Ex, u32);
+    impl Clone for H {
+        fn clone(&self) -> Self {
+            self.0.slots()[self.1 as usize].refs += 1;
+            H(self.0, self.1)
+        }
+    }
+    impl Drop for H {
+        fn drop(&mut self) {
+            let s = &mut self.0.slots()[self.1 as usize];
+            s.refs -= 1;
+            if s.refs == 0 {
+                self.0.release::<64>(self.1);
+            }
+        }
+    }
+
+    struct Sleep<const F: u32>(&'static Ex, bool);
+    impl<const F: u32> Future for Sleep<F> {
+        type Output = Result<(), Error>;
+        fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+            if self.1 {
+                return Poll::Ready(Ok(()));
+            }
+            self.1 = true;
+            let ex = self.0;
+            let pid = ex.current.get();
+            let tok = ex.token::<F>(pid);
+            ex.later::<F>(pid, tok, 1.0);
+            Poll::Pending
+        }
+    }
+
+    struct EvWait<const F: u32>(&'static Ex, u32, bool);
+    impl<const F: u32> Future for EvWait<F> {
+        type Output = Result<u64, Error>;
+        fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+            let ex = self.0;
+            if self.2 {
+                let s = &ex.slots()[self.1 as usize];
+                if F & 128 != 0 && !s.ok {
+                    return Poll::Ready(Err(Error::failed(0u8)));
+                }
+                return Poll::Ready(Ok(s.value));
+            }
+            self.2 = true;
+            let pid = ex.current.get();
+            let tok = ex.token::<F>(pid);
+            ex.slots()[self.1 as usize].waiter = (pid as u64) << 32 | tok as u64;
+            Poll::Pending
+        }
+    }
+
+    type Task = Pin<Box<dyn Future<Output = Result<(), Error>>>>;
+
+    pub fn handoff<const F: u32>(pairs: usize, rounds: usize) -> u64 {
+        let ex: &'static Ex = Box::leak(Box::new(Ex {
+            now_q: UnsafeCell::new((Vec::new(), 0)),
+            later_q: UnsafeCell::new(Vec::new()),
+            slots: UnsafeCell::new(Vec::new()),
+            free: UnsafeCell::new(Vec::new()),
+            tokens: UnsafeCell::new(Vec::new()),
+            current: Cell::new(0),
+            now: Cell::new(0.0),
+            now_key: Cell::new(0),
+            stamp: Cell::new(0),
+        }));
+        let mut tasks: Vec<Task> = Vec::new();
+        let total = Rc::new(Cell::new(0u64));
+        for _ in 0..pairs {
+            let slot: Rc<RefCell<Option<H>>> = Rc::new(RefCell::new(None));
+            let (b, t) = (slot.clone(), total.clone());
+            tasks.push(Box::pin(async move {
+                let mut sum = 0;
+                for _ in 0..rounds {
+                    let ev = H(ex, ex.alloc());
+                    *b.borrow_mut() = Some(ev.clone());
+                    if F & 1 != 0 {
+                        sum += EvWait::<F>(ex, ev.1, false).await?;
+                    } else {
+                        sum += EvWait::<F>(ex, ev.1, false).await.unwrap_or(0);
+                    }
+                }
+                t.set(t.get() + sum);
+                Ok(())
+            }));
+            let b = slot;
+            tasks.push(Box::pin(async move {
+                for k in 0..rounds as u64 {
+                    if F & 1 != 0 {
+                        Sleep::<F>(ex, false).await?;
+                    } else {
+                        let _ = Sleep::<F>(ex, false).await;
+                    }
+                    let i = b.borrow().as_ref().unwrap().1;
+                    ex.succeed::<F>(i, k);
+                }
+                Ok(())
+            }));
+        }
+        for i in 0..tasks.len() as u32 {
+            ex.tokens().push(0);
+            ex.q().0.push(Entry { key: 0, target: i, token: 0 });
+        }
+        let mut cx = Context::from_waker(Waker::noop());
+        loop {
+            let q = ex.q();
+            if q.1 == q.0.len() {
+                let later = unsafe { &mut *ex.later_q.get() };
+                if later.is_empty() {
+                    break;
+                }
+                q.0.clear();
+                q.1 = 0;
+                std::mem::swap(&mut q.0, later);
+                if F & 4 == 0 {
+                    ex.now.set(ex.now.get() + 1.0);
+                }
+            }
+            let q = ex.q();
+            let e = q.0[q.1];
+            q.1 += 1;
+            if F & 4 != 0 {
+                ex.now.set(f64::from_bits(e.key));
+                ex.now_key.set(e.key);
+            }
+            if e.target & FIRE != 0 {
+                let i = (e.target & !FIRE) as usize;
+                let s = &mut ex.slots()[i];
+                if F & 16 != 0 {
+                    s.state = 2;
+                }
+                if F & 32 != 0 {
+                    ex.stamp.set(ex.stamp.get() + 1);
+                    s.stamp = ex.stamp.get();
+                }
+                let w = std::mem::replace(&mut s.waiter, u64::MAX);
+                if w != u64::MAX {
+                    let pid = (w >> 32) as u32;
+                    if F & 2 == 0 || ex.tokens()[pid as usize] == w as u32 {
+                        ex.current.set(pid);
+                        let _ = tasks[pid as usize].as_mut().poll(&mut cx);
+                    }
+                }
+                let s = &mut ex.slots()[i];
+                s.refs -= 1;
+                if s.refs == 0 {
+                    ex.release::<F>(i as u32);
+                }
+            } else {
+                let pid = e.target;
+                if F & 2 == 0 || ex.tokens()[pid as usize] == e.token {
+                    ex.current.set(pid);
+                    let _ = tasks[pid as usize].as_mut().poll(&mut cx);
+                }
+            }
+        }
+        std::hint::black_box(total.get());
+        (pairs * rounds) as u64
+    }
 }
 
 type Probe = (&'static str, fn() -> u64);
 
-const PROBES: [Probe; 14] = [
+const PROBES: [Probe; 30] = [
     ("floor_handoff", || floor::handoff(200, 750)),
+    ("floor_rc", || floor::handoff_rc(200, 750)),
+    ("lad_base", || ladder::handoff::<0>(200, 750)),
+    ("lad_res", || ladder::handoff::<1>(200, 750)),
+    ("lad_tok", || ladder::handoff::<2>(200, 750)),
+    ("lad_wide", || ladder::handoff::<4>(200, 750)),
+    ("lad_slot", || ladder::handoff::<248>(200, 750)),
+    ("lad_assert", || ladder::handoff::<8>(200, 750)),
+    ("lad_state", || ladder::handoff::<16>(200, 750)),
+    ("lad_stamp", || ladder::handoff::<32>(200, 750)),
+    ("lad_free", || ladder::handoff::<64>(200, 750)),
+    ("lad_ok", || ladder::handoff::<144>(200, 750)),
+    ("lad_nook", || ladder::handoff::<120>(200, 750)),
+    ("lad_as_st", || ladder::handoff::<24>(200, 750)),
+    ("lad_st_fr", || ladder::handoff::<80>(200, 750)),
+    ("lad_st_sp", || ladder::handoff::<48>(200, 750)),
+    ("lad_all", || ladder::handoff::<255>(200, 750)),
     ("ev_alloc_free", ev_alloc_free),
     ("ev_clone_drop", ev_clone_drop),
     ("ev_succeed_fire", ev_succeed_fire),
