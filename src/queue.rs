@@ -150,6 +150,10 @@ impl Radix {
         false
     }
 
+    pub fn next_now(&self) -> Option<u32> {
+        None
+    }
+
     #[inline(always)]
     pub fn position(&self) -> u64 {
         0
@@ -446,6 +450,13 @@ impl Adaptive {
         self.head == self.b0.len() && self.last == now_key
     }
 
+    /// The target of the entry the next pop returns, if it is queued at the
+    /// current key.
+    #[inline(always)]
+    pub fn next_now(&self) -> Option<u32> {
+        self.b0.get(self.head).map(|e| e.target)
+    }
+
     /// Where the queue stands: grows with every pop, never shrinks. Two equal
     /// positions mean nothing was popped in between.
     #[inline(always)]
@@ -654,6 +665,10 @@ impl<const D: usize> DHeap<D> {
     #[inline(always)]
     pub fn now_empty(&self, _now_key: u64) -> bool {
         false
+    }
+
+    pub fn next_now(&self) -> Option<u32> {
+        None
     }
 
     #[inline(always)]

@@ -680,3 +680,38 @@ jobs         2.899  2.931   +1.1%  +1.1
 store        2.015  1.995   -1.0%  -1.7
 tank         2.063  2.044   -0.9%  -1.2
 ```
+
+### Prefetch what the next entry touches (kept)
+
+After popping an entry, the run loop peeks at the next one in bucket 0
+and prefetches its memory: for a wake, the process slot and the first and
+last cache lines of its future; for a fire, the event slot and the future
+of the process waiting on it. Each process runs once per step of the
+clock, so with hundreds of processes their memory is out of L1 by the
+time it is touched again (event_ping with 200 pairs costs 40.9 ns per
+round against 36.7 ns with 2 pairs). Variants, against the last commit:
+
+```text
+variant                                   handoff  conditions  clock
+event or process slot, first task line    -0.9%    -6.1%       -3.7%
++ the waiting process's future on fire    -1.7%   -10.0%       -2.6%
++ the future's last line (kept)           -2.7%   -10.9%       -2.1%   (vs previous row: handoff -2.7%, z -1.4)
++ slots two entries ahead                 +1.7%    +1.2%       -1.2%   (vs previous row; dropped)
+```
+
+Kept, 10 rounds:
+
+```text
+workload    before  after   delta     z
+clock        4.705  4.589   -2.5%  -2.0
+handoff      5.995  5.954   -0.7%  -0.9
+conditions  11.527 10.249  -11.1%  -3.0
+interrupts   6.510  6.561   +0.8%  +0.5
+bank         3.047  3.032   -0.5%  -0.9
+jobs         2.921  2.932   +0.4%  +0.0
+store        1.978  1.984   +0.3%  -0.1
+tank         2.034  2.084   +2.5%  +1.7
+```
+
+Handoff's misses are on the user's data: the shared `RefCell` and the
+event slot reached through it, which no queue entry names.

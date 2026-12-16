@@ -94,6 +94,28 @@ pub(crate) struct EventSlot {
     pub kind: EvKind,
 }
 
+/// Ask the processor to start loading the cache line at `p`.
+#[inline(always)]
+fn prefetch<T: ?Sized>(p: *const T) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: a prefetch is a hint; it never faults.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(p.cast())
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = p;
+}
+
+/// Start loading a task's future: its first and last cache lines.
+#[inline(always)]
+fn prefetch_task(t: NonNull<dyn Task>) {
+    // SAFETY: a live process's task is a live allocation of its size.
+    let size = unsafe { std::mem::size_of_val(t.as_ref()) };
+    let p = t.as_ptr() as *const u8;
+    prefetch(p);
+    prefetch(p.wrapping_add(size.saturating_sub(1)));
+}
+
 /// A spawned process: the user's future plus how to report its result.
 pub(crate) trait Task {
     fn poll_task(self: Pin<&mut Self>, inner: &Inner, ev: u32) -> Poll<()>;
@@ -264,6 +286,35 @@ impl State {
     fn proc(&mut self, i: u32) -> &mut ProcSlot {
         debug_assert!((i as usize) < self.procs.len());
         unsafe { self.procs.get_unchecked_mut(i as usize) }
+    }
+
+    /// Start loading what the entry with `target` will touch first: the
+    /// process slot and future it resumes, or the event slot it fires and
+    /// the future of the process waiting on it.
+    #[inline(always)]
+    fn prefetch(&mut self, target: u32) {
+        let idx = target & IDX_MASK;
+        match target >> KIND_SHIFT {
+            WAKE => {
+                let p = self.proc(idx);
+                prefetch(p as *const ProcSlot);
+                if let Some(t) = p.task {
+                    prefetch_task(t);
+                }
+            }
+            FIRE => {
+                let e = self.ev(idx);
+                prefetch(e as *const EventSlot);
+                let w = e.waiter;
+                if w != NO_WAITER && w & COND_WAITER == 0 {
+                    let p = self.proc(((w >> 32) as u32) & 0x7fff_ffff);
+                    if let Some(t) = p.task {
+                        prefetch_task(t);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Whether waiter `w` can no longer be resumed: its process waits for
@@ -449,6 +500,11 @@ impl Inner {
         st.now = queue::time(e.key);
         st.now_key = e.key;
         let idx = e.target & IDX_MASK;
+        // The next entry's memory is often out of L1 (every process ran since
+        // it was last touched); start loading it while this one runs.
+        if let Some(next) = st.queue.next_now() {
+            st.prefetch(next);
+        }
         match e.target >> KIND_SHIFT {
             WAKE => {
                 if st.proc(idx).token == e.token {
