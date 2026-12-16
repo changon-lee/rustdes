@@ -55,17 +55,27 @@ impl Default for Sim {
 }
 
 impl Clone for Sim {
+    #[inline]
     fn clone(&self) -> Self {
         Sim { inner: self.inner.clone(), owner: false }
     }
 }
 
 impl Drop for Sim {
+    /// Inline: processes drop their clones often; only the owner's drop is work.
+    #[inline]
     fn drop(&mut self) {
         if self.owner {
-            self.inner.teardown();
-            self.inner.orphan();
+            self.drop_owner();
         }
+    }
+}
+
+impl Sim {
+    #[inline(never)]
+    fn drop_owner(&self) {
+        self.inner.teardown();
+        self.inner.orphan();
     }
 }
 

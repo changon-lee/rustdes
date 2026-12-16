@@ -641,3 +641,21 @@ tank         2.084  2.122   +1.8%  +1.3
 So code placement alone moves a workload by up to about 7% on this CPU,
 in either direction, from changes that do not touch its code. Kept for
 handoff and conditions; the bar's runs need margin for placement.
+
+### Inline a Sim clone's drop (kept)
+
+`Sim`'s `Drop` and `Clone` were not `#[inline]`, so every process that
+captured a clone paid a call to drop it (1.5% of bank's samples in
+`Sim::drop`). The drop is now inline, with the owner's teardown out of line.
+
+```text
+workload    before  after   delta     z
+clock        5.171  5.132   -0.8%  -1.0
+bank         3.144  3.064   -2.5%  -2.3
+jobs         3.087  2.939   -4.8%  -3.6
+store        2.004  2.006   +0.1%  +0.9
+handoff      6.213  6.385   +2.8%  +2.1   (no Sim drop per round: placement)
+conditions  12.128 12.030   -0.8%  -1.1
+interrupts   6.774  6.845   +1.0%  +0.2
+tank         2.236  2.114   -5.4%  -2.2   (placement, back)
+```
