@@ -759,6 +759,7 @@ impl Inner {
     // --- conditions -----------------------------------------------------------
 
     /// Register condition `cond` on child `child` (not yet processed).
+    #[inline]
     pub(crate) fn add_cond_waiter(&self, child: u32, cond: u32) {
         let st = self.st();
         let w = waiter(true, cond, st.events[cond as usize].epoch);

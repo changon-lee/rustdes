@@ -20,7 +20,7 @@ pub trait EventSet: set_sealed::Sealed {
     /// `all_of`'s value: every element's value.
     type AllOutput;
     #[doc(hidden)]
-    fn each(&self, f: &mut dyn FnMut(&Rc<Inner>, u32));
+    fn each<Visit: FnMut(&Rc<Inner>, u32)>(&self, f: Visit);
     #[doc(hidden)]
     fn read_any(&self, snap: u64) -> Self::AnyOutput;
     #[doc(hidden)]
@@ -40,7 +40,8 @@ macro_rules! tuple_set {
         impl<$($W: Waitable),+> EventSet for ($($W,)+) {
             type AnyOutput = ($(Option<$W::Output>,)+);
             type AllOutput = ($($W::Output,)+);
-            fn each(&self, f: &mut dyn FnMut(&Rc<Inner>, u32)) {
+            #[inline]
+            fn each<Visit: FnMut(&Rc<Inner>, u32)>(&self, mut f: Visit) {
                 $(f(self.$i.engine(), self.$i.slot());)+
             }
             fn read_any(&self, snap: u64) -> Self::AnyOutput {
@@ -67,7 +68,7 @@ impl<W: Waitable> set_sealed::Sealed for Vec<W> {}
 impl<W: Waitable> EventSet for Vec<W> {
     type AnyOutput = Vec<Option<W::Output>>;
     type AllOutput = Vec<W::Output>;
-    fn each(&self, f: &mut dyn FnMut(&Rc<Inner>, u32)) {
+    fn each<Visit: FnMut(&Rc<Inner>, u32)>(&self, mut f: Visit) {
         for w in self {
             f(w.engine(), w.slot());
         }
@@ -82,11 +83,12 @@ impl<W: Waitable> EventSet for Vec<W> {
 
 /// Build the condition's event: trigger it now if its outcome is already
 /// decided, else register it on the children still to come.
+#[inline]
 pub(crate) fn new_condition<S: EventSet>(inner: &Rc<Inner>, set: &S, all: bool) -> u32 {
     let ev = inner.alloc_event(if all { EvKind::AllOf } else { EvKind::AnyOf }, 1);
     let (mut count, mut done) = (0u32, 0u32);
     let mut failed: Option<Error> = None;
-    set.each(&mut |eng, child| {
+    set.each(|eng, child| {
         assert!(Rc::ptr_eq(eng, inner), "dse: a condition's events must belong to its simulation");
         count += 1;
         let s = &inner.st().events[child as usize];
@@ -104,7 +106,7 @@ pub(crate) fn new_condition<S: EventSet>(inner: &Rc<Inner>, set: &S, all: bool) 
         inner.trigger(ev, true);
     } else {
         inner.st().events[ev as usize].aux = if all { count - done } else { 1 };
-        set.each(&mut |_, child| {
+        set.each(|_, child| {
             if inner.state(child) != EvState::Processed {
                 inner.add_cond_waiter(child, ev);
             }
