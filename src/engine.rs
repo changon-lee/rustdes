@@ -371,7 +371,7 @@ impl Inner {
     }
 
     /// Deliver a processed event to one waiter. Returns false for a stale waiter.
-    #[inline]
+    #[inline(always)]
     fn notify(&self, w: u64, ev: u32, ok: bool) -> bool {
         let idx = ((w >> 32) as u32) & 0x7fff_ffff;
         let tag = w as u32;
@@ -393,6 +393,7 @@ impl Inner {
         true
     }
 
+    #[inline(never)]
     fn child_done(&self, cond: u32, child: u32, ok: bool) {
         let st = self.st();
         if ok {
@@ -410,6 +411,7 @@ impl Inner {
 
     // --- events ---------------------------------------------------------------
 
+    #[inline(always)]
     pub(crate) fn alloc_event(&self, kind: EvKind, refs: u32) -> u32 {
         let st = self.st();
         if let Some(i) = st.free_events.pop() {
@@ -422,6 +424,14 @@ impl Inner {
             s.aux = 0;
             i
         } else {
+            self.grow_events(kind, refs)
+        }
+    }
+
+    #[inline(never)]
+    fn grow_events(&self, kind: EvKind, refs: u32) -> u32 {
+        let st = self.st();
+        {
             let i = st.events.len() as u32;
             assert!(i < IDX_MASK, "dse: too many live events");
             st.events.push(EventSlot {
@@ -448,7 +458,7 @@ impl Inner {
     }
 
     /// Drop one reference; free the slot at zero.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn release(&self, ev: u32) {
         let st = self.st();
         let s = &mut st.events[ev as usize];
@@ -458,6 +468,7 @@ impl Inner {
         }
     }
 
+    #[inline(always)]
     fn free_event(&self, ev: u32) {
         let st = self.st();
         let s = &mut st.events[ev as usize];
@@ -467,12 +478,12 @@ impl Inner {
         s.rest.clear();
         let value = std::mem::replace(&mut s.value, ValueBox::EMPTY);
         st.free_events.push(ev);
-        drop(value);
+        drop(value); // may run user code: nothing borrowed from `st` is used after
     }
 
     /// Mark a pending event triggered and queue it at the current time. Its value
     /// (or `Error`) must already be stored.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn trigger(&self, ev: u32, ok: bool) {
         let st = self.st();
         let snap = st.stamp;
