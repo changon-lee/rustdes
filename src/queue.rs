@@ -331,6 +331,74 @@ mod tests {
         order(|q: &mut DHeap<4>, e| q.push(e), |q, l| q.pop_before(l), &mut q);
     }
 
+    /// Random pushes at or after the clock, pops with random limits, peeks and
+    /// drains, checked against a sorted list. Queue sizes swing from empty to
+    /// a few hundred and back, with bursts at one time.
+    fn model<Q>(
+        mut q: Q,
+        push: impl Fn(&mut Q, Entry),
+        pop: impl Fn(&mut Q, u64) -> Option<Entry>,
+        peek: impl Fn(&Q) -> Option<u64>,
+        drain: impl Fn(&mut Q) -> Vec<Entry>,
+    ) {
+        let mut x = 0x2545F4914F6CDD1Du64;
+        let mut rnd = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let mut model: Vec<(u64, u32)> = Vec::new(); // (key, seq), kept sorted
+        let mut now = 0.0f64;
+        let mut seq = 0u32;
+        for step in 0..60_000u32 {
+            let phase = (step / 3000) % 4; // grow, mixed, shrink, mixed
+            let pushes = match phase {
+                0 => 3,
+                2 => 0,
+                _ => 1 + rnd(2),
+            };
+            let burst = rnd(500) == 0; // many at one time: fills the run from one end
+            for _ in 0..if burst { 300 } else { pushes } {
+                let t = match if burst { 0 } else { rnd(4) } {
+                    0 => now,
+                    1 => now + rnd(4) as f64 * 0.25,
+                    _ => now + rnd(1000) as f64 * 0.013,
+                };
+                seq += 1;
+                push(&mut q, Entry { key: key(t), target: seq, token: 0 });
+                let pos = model.partition_point(|&(k, _)| k <= key(t));
+                model.insert(pos, (key(t), seq));
+            }
+            assert_eq!(peek(&q), model.first().map(|m| m.0));
+            let limit = if rnd(8) == 0 { key(now + rnd(3) as f64 * 0.5) } else { u64::MAX };
+            let pops = if phase == 2 { 3 } else { 1 + rnd(2) };
+            for _ in 0..pops {
+                let want = model.first().filter(|m| m.0 < limit).copied();
+                let got = pop(&mut q, limit).map(|e| (e.key, e.target));
+                assert_eq!(got, want, "step {step}");
+                if want.is_some() {
+                    model.remove(0);
+                    now = time(want.unwrap().0);
+                }
+            }
+            if step % 20_000 == 19_999 {
+                let mut all: Vec<(u64, u32)> = drain(&mut q).iter().map(|e| (e.key, e.target)).collect();
+                all.sort();
+                assert_eq!(all, model);
+                model.clear();
+                assert_eq!(peek(&q), None);
+            }
+        }
+    }
+
+    #[test]
+    fn every_queue_matches_a_sorted_list() {
+        model(Radix::new(key(0.0)), |q, e| q.push(e), |q, l| q.pop_before(l), |q| q.peek_key(), |q| q.drain());
+        model(DHeap::<2>::new(key(0.0)), |q, e| q.push(e), |q, l| q.pop_before(l), |q| q.peek_key(), |q| q.drain());
+        model(DHeap::<4>::new(key(0.0)), |q, e| q.push(e), |q, l| q.pop_before(l), |q| q.peek_key(), |q| q.drain());
+    }
+
     #[test]
     fn key_preserves_order() {
         let ts = [f64::NEG_INFINITY, -3.5, -1e-300, -0.0, 0.0, 1e-300, 1.0, 2.5, f64::INFINITY];
@@ -371,6 +439,36 @@ mod probe {
             }
             let el = start.elapsed();
             println!("{} pops in {:?}: {:.1} ns/pop+push", n, el, el.as_nanos() as f64 / n as f64);
+        }
+    }
+
+    /// Few entries at random times, like the store, tank and bank workloads.
+    #[test]
+    #[ignore]
+    fn small_random_traffic() {
+        for size in [4u32, 20, 40] {
+            let mut rng = 0x9E3779B97F4A7C15u64;
+            let mut next = move || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                (rng >> 11) as f64 / (1u64 << 53) as f64
+            };
+            let delays: Vec<f64> = (0..1_000_000).map(|_| -(1.0 - next()).ln() * 5.0).collect();
+            let mut q = Queue::new(key(0.0));
+            for i in 0..size {
+                q.push(Entry { key: key(next() * 10.0), target: i, token: 0 });
+            }
+            let start = Instant::now();
+            let mut n = 0usize;
+            while let Some(e) = q.pop_before(u64::MAX) {
+                n += 1;
+                if let Some(&d) = delays.get(n) {
+                    q.push(Entry { key: key(time(e.key) + d), target: e.target, token: 0 });
+                }
+            }
+            let el = start.elapsed();
+            println!("size {size}: {:.1} ns/pop+push", el.as_nanos() as f64 / n as f64);
         }
     }
 }
