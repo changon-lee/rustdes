@@ -267,11 +267,16 @@ impl Inner {
         let first = std::mem::replace(&mut s.first, NO_WAITER);
         let mut delivered = false;
         if first != NO_WAITER {
-            let rest = std::mem::take(&mut s.rest);
             delivered = self.notify(first, ev, ok);
-            for w in rest {
+            // Waiters run user code, which may grow the event table, so index
+            // afresh each time. Nothing adds waiters to a processed event, and
+            // the queue's reference keeps this slot alive until `release`.
+            let mut i = 0;
+            while let Some(&w) = self.st().events[ev as usize].rest.get(i) {
                 delivered |= self.notify(w, ev, ok);
+                i += 1;
             }
+            self.st().events[ev as usize].rest.clear();
         }
         if !ok && !delivered {
             self.unhandled(ev);
