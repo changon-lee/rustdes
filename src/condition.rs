@@ -144,8 +144,9 @@ macro_rules! condition {
         }
 
         impl<S: EventSet> Drop for $name<S> {
+            #[inline]
             fn drop(&mut self) {
-                self.inner.release(self.ev);
+                self.inner.release_handle(self.ev);
             }
         }
 

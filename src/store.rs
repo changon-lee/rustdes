@@ -251,7 +251,7 @@ impl<T: 'static> Shared<T> {
         if self.inner.state(ev) == EvState::Pending {
             return self.withdraw(ev, get);
         }
-        self.inner.release(ev);
+        self.inner.release_handle(ev);
     }
 
     #[inline(never)]

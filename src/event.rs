@@ -259,8 +259,9 @@ impl<T> Clone for Process<T> {
 }
 
 impl<T> Drop for Process<T> {
+    #[inline]
     fn drop(&mut self) {
-        self.inner.release(self.ev);
+        self.inner.release_handle(self.ev);
     }
 }
 

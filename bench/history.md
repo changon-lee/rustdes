@@ -385,3 +385,26 @@ handoff      6.476  6.511   +0.5%  +0.4
 conditions  13.302 13.133   -1.3%  -1.8
 interrupts   7.194  6.714   -6.7%  -3.7
 ```
+
+### The slim handle release for every handle (kept)
+
+The `Event` drop already decremented inline and freed out of line. The
+drops of `Process`, `AnyOf`/`AllOf` and store and container op handles now
+do the same, so their drop glue inlines where the handle dies. bank and
+jobs drop a `Process` handle per customer or job right after spawning it.
+
+```text
+workload    before  after   delta     z
+clock        5.067  5.000   -1.3%  -2.0
+handoff      6.449  6.421   -0.4%  -0.8
+conditions  13.213 13.127   -0.6%  -0.1
+interrupts   6.754  6.801   +0.7%  +0.4
+bank         3.346  3.177   -5.0%  -2.8
+jobs         3.239  3.146   -2.9%  -2.0
+store        2.457  2.447   -0.4%  -1.3
+tank         2.413  2.416   +0.1%  +0.2
+```
+
+A 32-byte process slot (the process id moved to its own table) measured
+neutral (handoff -1.2% z -2.0, tank +2.5% z +1.6, the rest within noise)
+and was not kept.
