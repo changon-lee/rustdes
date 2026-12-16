@@ -52,20 +52,24 @@ struct Now {
     token: u32,
 }
 
-/// Append entries to bucket 0 without their keys, in one pass with no
-/// capacity check per entry.
+/// Append the leading entries of `es` with key `key` to bucket 0, without
+/// their keys, in one pass with no capacity check per entry. Returns the rest.
 #[inline(always)]
-fn move_to_now(v: &mut Vec<Now>, es: &[Entry]) {
+fn take_now_run<'a>(v: &mut Vec<Now>, es: &'a [Entry], key: u64) -> &'a [Entry] {
     v.reserve(es.len());
     let n = v.len();
+    let mut k = 0;
     // SAFETY: capacity >= n + es.len(), and the loop writes slots n.. once each.
     unsafe {
         let p = v.as_mut_ptr().add(n) as *mut u64;
-        for (k, e) in es.iter().enumerate() {
+        while k < es.len() && es.get_unchecked(k).key == key {
+            let e = es.get_unchecked(k);
             p.add(k).write((e.token as u64) << 32 | e.target as u64);
+            k += 1;
         }
-        v.set_len(n + es.len());
+        v.set_len(n + k);
     }
+    &es[k..]
 }
 
 /// `put` for bucket 0.
@@ -578,11 +582,13 @@ impl Adaptive {
         self.last = min;
         let mut rest = &bucket[..];
         while let Some(&first) = rest.first() {
+            if first.key == min {
+                rest = take_now_run(&mut self.b0, rest, min);
+                continue;
+            }
             let n = rest.iter().position(|e| e.key != first.key).unwrap_or(rest.len());
             let x = first.key ^ min;
-            if x == 0 {
-                move_to_now(&mut self.b0, &rest[..n]);
-            } else {
+            {
                 let j = (63 - x.leading_zeros()) as usize & 63;
                 self.buckets[j].extend_from_slice(&rest[..n]);
                 self.mins[j] = self.mins[j].min(first.key);

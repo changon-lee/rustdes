@@ -985,3 +985,48 @@ jobs         2.781  2.785   +0.1%  -0.2
 store        1.983  1.993   +0.5%  +1.9
 tank         2.040  2.049   +0.5%  +0.5
 ```
+
+### Rejected: a 32-byte process slot, an inline free on handle drop, and more
+
+Each against the refill-pass build, 10-16 rounds:
+
+```text
+change                                          handoff  others
+process slot 40 -> 32 bytes (started bit
+  packed into the event word)                    +0.4%   clock -2.9%, jobs +2.9% (z +2.2)
+free the event inline when a handle drops it     +1.6%   conditions +1.8%, interrupts -3.0%
+queue key of now + delay without the -0.0 fold   +2.8%   conditions -3.1%, bank -1.9%
+  (16 rounds on handoff alone: z +3.6)
+run's loop without the limit test (folded away)  +0.1%   all within 1.9%
+fire's rest check as `more != NONE || !ok`       +0.5%   all within 1.2%
+```
+
+The third removes two instructions from every push and still loses 2.8%
+on handoff: code placement moves handoff by about that much, so a change
+is kept only when it wins across workloads.
+
+Where handoff's remaining time goes (`--addr`, 25 reps): the two hottest
+poll addresses are first touches of an event slot that left L1 during the
+400 resumes since its last use: the signaller's `succeed` (4.0% of
+samples) and the waiter dropping last round's event from its `RefCell`
+(2.8%). 200 pairs of futures, process slots, events and `Rc` boxes are
+about 90 KB, past the 32 KB L1; the engine can prefetch the next entry's
+process and future, not the user data a future reaches.
+
+### A refill copies its current-key runs in one pass (kept)
+
+The radix refill found each run's length with one scan and copied it into
+bucket 0 with a second. Runs at the new key now copy while the key
+matches, in one pass; runs at other keys go to their buckets as before.
+
+```text
+workload    before  after   delta     z   (12 rounds)
+clock        3.916  3.807   -2.8%  -2.1
+handoff      5.426  5.352   -1.4%  -1.6
+conditions   9.501  9.403   -1.0%  -1.2
+interrupts   5.581  5.472   -1.9%  -0.8
+bank         2.907  2.904   -0.1%  -1.0
+jobs         2.812  2.814   +0.1%  +0.1
+store        1.972  1.963   -0.5%  -0.8
+tank         2.059  2.039   -1.0%  -2.4
+```
