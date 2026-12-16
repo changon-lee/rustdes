@@ -928,3 +928,41 @@ the gain is the allocator calls, not alignment. Kept the plain 16-byte
 carving. New test: 3000 live futures of 16 to 4100 bytes, finishing and
 reusing blocks, each still sees its own data (carving 16 bytes short
 crashes it).
+
+### Rejected: pre-sized vectors, bucket memory handed between buckets
+
+Per rep, handoff's buckets grew about 22 vectors to 4 KB each: the bucket a
+run of pushes at `t+1` fills changes with the bits of `t`, and each keeps
+its peak capacity. Two ways to spend less on growth, against the chunked
+pool, 8-10 rounds:
+
+```text
+variant                                 clock  handoff  interrupts  bank   store  tank
+capacities reserved at Sim::new         -0.6%   +1.5%      +5.7%   +5.1%  +5.5%  +5.7%
+an emptied bucket's memory goes to the
+  next bucket that must grow            +2.6%   +0.5%      -0.8%   +0.2%  +0.2%  -0.5%
+```
+
+Reserving 1 MB up front costs its page faults on every simulation, and
+the hand-over gains nothing measurable: growth is not handoff's limiter.
+
+### The run loop prefetches a task's first two lines (kept)
+
+The hottest run-loop addresses for handoff sat behind the prefetch of the
+next task: its size came from the vtable (two dependent loads after the
+process slot) to prefetch the last line. Futures are 64 to 136 bytes, so
+the loop now prefetches the first two lines, with no loads beyond the
+task pointer. A third line (`+128`) measured the same on handoff and lost
+clock's gain.
+
+```text
+workload    before  after   delta     z   (10 rounds)
+clock        4.074  3.868   -5.1%  -3.6
+handoff      5.418  5.362   -1.0%  -1.4
+conditions   9.882  9.655   -2.3%  -2.1
+interrupts   5.604  5.588   -0.3%  -0.4
+bank         2.873  2.870   -0.1%  +0.1
+jobs         2.820  2.775   -1.6%  -1.4
+store        1.985  1.952   -1.7%  -0.5
+tank         2.011  2.023   +0.6%  +0.2
+```

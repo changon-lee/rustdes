@@ -107,14 +107,14 @@ fn prefetch<T: ?Sized>(p: *const T) {
     let _ = p;
 }
 
-/// Start loading a task's future: its first and last cache lines.
+/// Start loading a task's future: its first two cache lines (most futures
+/// are 64 to 136 bytes). Its size would take two more dependent loads (the
+/// vtable, then its size field) ahead of the prefetch.
 #[inline(always)]
 fn prefetch_task(t: NonNull<dyn Task>) {
-    // SAFETY: a live process's task is a live allocation of its size.
-    let size = unsafe { std::mem::size_of_val(t.as_ref()) };
     let p = t.as_ptr() as *const u8;
     prefetch(p);
-    prefetch(p.wrapping_add(size.saturating_sub(1)));
+    prefetch(p.wrapping_add(64));
 }
 
 /// Define a function with the System V calling convention on x86-64 (the
