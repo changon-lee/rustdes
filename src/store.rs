@@ -75,8 +75,18 @@ impl<T: 'static> Core<T> {
         }
     }
 
+    /// Add an item: the plain store's case inline, the others out of line.
+    #[inline(always)]
     fn add(&mut self, item: T, key: u64) {
         self.seq += 1;
+        match &mut self.items {
+            Items::Fifo(v) => v.push_back(item),
+            _ => self.add_other(item, key),
+        }
+    }
+
+    #[inline(never)]
+    fn add_other(&mut self, item: T, key: u64) {
         match &mut self.items {
             Items::Fifo(v) => v.push_back(item),
             Items::Filter(v) => v.push(item),
@@ -84,7 +94,17 @@ impl<T: 'static> Core<T> {
         }
     }
 
+    /// Take the next item (there is one): the plain store's case inline.
+    #[inline(always)]
     fn take(&mut self) -> T {
+        match &mut self.items {
+            Items::Fifo(v) => v.pop_front().unwrap(),
+            _ => self.take_other(),
+        }
+    }
+
+    #[inline(never)]
+    fn take_other(&mut self) -> T {
         match &mut self.items {
             Items::Fifo(v) => v.pop_front().unwrap(),
             Items::Filter(v) => v.remove(0),
@@ -196,13 +216,15 @@ impl<T: 'static> Shared<T> {
         })
     }
 
+    /// Inline where it is called, so the handle is built in place (a handle
+    /// returned from a call goes through the stack, at a stall); the queued
+    /// case is out of line and returns only the event.
+    #[inline(always)]
     fn put(self: &Rc<Self>, item: T, priority: f64) -> Put<T> {
         assert!(!priority.is_nan(), "dse: a priority must not be nan");
         let mut c = self.core.borrow_mut();
         if c.dead_puts >= 32 && c.dead_puts * 2 >= c.puts.len() {
-            let inner = &self.inner;
-            c.puts.retain(|op| live(inner, op.ev, op.epoch));
-            c.dead_puts = 0;
+            self.compact_puts(&mut c);
         }
         let key = queue::key(priority);
         // Served at once, exactly as serve() would take it from the queue.
@@ -213,17 +235,13 @@ impl<T: 'static> Shared<T> {
                 c.add(item, key);
                 (SETTLED, pos)
             }
-            None => {
+            None if at_once => {
                 let ev = self.inner.alloc_event(EvKind::Op, 1);
-                if at_once {
-                    c.add(item, key);
-                    self.inner.trigger(ev, true);
-                } else {
-                    let epoch = self.inner.st().ev(ev).epoch;
-                    c.puts.push_back(PutOp { ev, epoch, key, item });
-                }
+                c.add(item, key);
+                self.inner.trigger(ev, true);
                 (ev, 0)
             }
+            None => (self.queue_put(&mut c, item, key), 0),
         };
         if c.waiting() {
             c.serve(&self.inner);
@@ -232,12 +250,34 @@ impl<T: 'static> Shared<T> {
         Put { sh: self.clone(), ev: Cell::new(ev), pos }
     }
 
+    #[inline(never)]
+    fn queue_put(&self, c: &mut Core<T>, item: T, key: u64) -> u32 {
+        let ev = self.inner.alloc_event(EvKind::Op, 1);
+        let epoch = self.inner.st().ev(ev).epoch;
+        c.puts.push_back(PutOp { ev, epoch, key, item });
+        ev
+    }
+
+    #[inline(never)]
+    fn compact_puts(&self, c: &mut Core<T>) {
+        let inner = &self.inner;
+        c.puts.retain(|op| live(inner, op.ev, op.epoch));
+        c.dead_puts = 0;
+    }
+
+    #[inline(never)]
+    fn compact_gets(&self, c: &mut Core<T>) {
+        let inner = &self.inner;
+        c.gets.retain(|op| live(inner, op.ev, op.epoch));
+        c.dead_gets = 0;
+    }
+
+    /// Inline, as `put`.
+    #[inline(always)]
     fn get(self: &Rc<Self>, filter: Option<Filter<T>>) -> Get<T> {
         let mut c = self.core.borrow_mut();
         if c.dead_gets >= 32 && c.dead_gets * 2 >= c.gets.len() {
-            let inner = &self.inner;
-            c.gets.retain(|op| live(inner, op.ev, op.epoch));
-            c.dead_gets = 0;
+            self.compact_gets(&mut c);
         }
         // Served at once, exactly as serve() would: no waiting put can be
         // ahead of it, since puts wait only while the store is full.
@@ -245,23 +285,27 @@ impl<T: 'static> Shared<T> {
         let settled = if at_once { self.inner.settle_now() } else { None };
         let (ev, pos, item) = match settled {
             Some(pos) => (SETTLED, pos, Some(c.take())),
-            None => {
+            None if at_once => {
                 let ev = self.inner.alloc_event(EvKind::Op, 1);
-                if at_once {
-                    let item = c.take();
-                    self.inner.succeed(ev, item);
-                } else {
-                    let epoch = self.inner.st().ev(ev).epoch;
-                    c.gets.push_back(GetOp { ev, epoch, filter });
-                }
+                let item = c.take();
+                self.inner.succeed(ev, item);
                 (ev, 0, None)
             }
+            None => (self.queue_get(&mut c, filter), 0, None),
         };
         if c.waiting() {
             c.serve(&self.inner);
         }
         drop(c);
         Get { sh: self.clone(), ev: Cell::new(ev), pos, item: Cell::new(item) }
+    }
+
+    #[inline(never)]
+    fn queue_get(&self, c: &mut Core<T>, filter: Option<Filter<T>>) -> u32 {
+        let ev = self.inner.alloc_event(EvKind::Op, 1);
+        let epoch = self.inner.st().ev(ev).epoch;
+        c.gets.push_back(GetOp { ev, epoch, filter });
+        ev
     }
 
     /// Withdraw op `ev` if it still waits, then release the handle's reference.
@@ -348,13 +392,13 @@ impl<T: 'static> Store<T> {
     }
 
     /// A put that triggers once `item` is in the store.
-    #[inline]
+    #[inline(always)]
     pub fn put(&self, item: T) -> Put<T> {
         self.0.put(item, 0.0)
     }
 
     /// A get that triggers with the item it took.
-    #[inline]
+    #[inline(always)]
     pub fn get(&self) -> Get<T> {
         self.0.get(None)
     }
@@ -384,13 +428,13 @@ impl<T: 'static> FilterStore<T> {
         FilterStore::new(sim, usize::MAX)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn put(&self, item: T) -> Put<T> {
         self.0.put(item, 0.0)
     }
 
     /// A get that takes the first item.
-    #[inline]
+    #[inline(always)]
     pub fn get(&self) -> Get<T> {
         self.0.get(None)
     }
@@ -428,12 +472,12 @@ impl<T: 'static> PriorityStore<T> {
 
     /// # Panics
     /// If `priority` is nan.
-    #[inline]
+    #[inline(always)]
     pub fn put(&self, item: T, priority: f64) -> Put<T> {
         self.0.put(item, priority)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn get(&self) -> Get<T> {
         self.0.get(None)
     }

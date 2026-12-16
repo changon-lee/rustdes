@@ -562,3 +562,31 @@ and stepped. Pushing the late entry at the back instead of the front, or
 never counting a settled operation processed, fails it.
 New lever: `bench/check.py [NAME]` checks a build's results on all eight
 workloads against SimPy's (as the last compare.py printed them) in seconds.
+
+### Build store and container handles in place (kept)
+
+With the settled position and item, a store `Get` grew to 40 bytes and a
+`Put` to 24, and `Store::get`, `Shared::get` and `Shared::op` (container)
+were calls that returned them through the stack: the consumer's profile
+showed 3% of samples on the first load after `Store::get` returned
+(stalls.py's pattern). `Shared::put`/`get`, the container's `op` and the
+public `put`/`get` are now inline, with the queued case (`queue_put`,
+`queue_get`, `queue_op`) out of line returning only the event. The plain
+store's `add`/`take` are inline too, the priority and filter cases out of
+line.
+
+```text
+workload    before  after   delta     z     (settle1 -> sinl2)
+clock        5.173  5.090   -1.6%  -1.8
+handoff      6.268  6.305   +0.6%  +0.1
+conditions  12.302 12.250   -0.4%  -0.3
+interrupts   6.668  6.695   +0.4%  -0.3
+bank         3.167  3.121   -1.4%  -0.1
+jobs         2.974  3.001   +0.9%  +0.9
+store        2.193  1.980   -9.7%  -3.8
+tank         2.086  2.039   -2.3%  -2.5
+```
+
+On the way: inlining the container's `op` alone made tank 5% slower,
+because `Container::get`/`put` (only `#[inline]`) then stayed calls that
+returned the bigger handle; forcing them inline fixed it.

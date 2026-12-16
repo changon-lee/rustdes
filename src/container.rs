@@ -99,6 +99,10 @@ struct Shared {
 
 impl Shared {
     /// Make a put or get: its event, or `SETTLED` and the queue position.
+    /// Inline where it is called, so the handle is built in place (a pair
+    /// returned from a call goes through the stack, at a stall); the queued
+    /// case is out of line and returns only the event.
+    #[inline(always)]
     fn op(&self, amount: f64, get: bool) -> (u32, u64) {
         let mut c = self.core.borrow_mut();
         let c = &mut *c;
@@ -117,22 +121,26 @@ impl Shared {
                 c.level += if get { -amount } else { amount };
                 (SETTLED, pos)
             }
-            None => {
+            None if at_once => {
                 let ev = self.inner.alloc_event(EvKind::Op, 1);
-                if at_once {
-                    c.level += if get { -amount } else { amount };
-                    self.inner.trigger(ev, true);
-                } else {
-                    let epoch = self.inner.st().ev(ev).epoch;
-                    side.push(Op { ev, epoch, amount }, &self.inner);
-                }
+                c.level += if get { -amount } else { amount };
+                self.inner.trigger(ev, true);
                 (ev, 0)
             }
+            None => (self.queue_op(side, amount), 0),
         };
         if c.waiting() {
             c.serve(&self.inner);
         }
         r
+    }
+
+    #[inline(never)]
+    fn queue_op(&self, side: &mut Waitlist, amount: f64) -> u32 {
+        let ev = self.inner.alloc_event(EvKind::Op, 1);
+        let epoch = self.inner.st().ev(ev).epoch;
+        side.push(Op { ev, epoch, amount }, &self.inner);
+        ev
     }
 
     /// Withdraw op `ev` if it still waits, then release the handle's reference.
@@ -180,7 +188,7 @@ impl Container {
     ///
     /// # Panics
     /// Unless `0 < amount <= capacity`.
-    #[inline]
+    #[inline(always)]
     pub fn put(&self, amount: f64) -> Put {
         let (ev, pos) = self.0.op(amount, false);
         Put { sh: self.0.clone(), ev: Cell::new(ev), pos }
@@ -190,7 +198,7 @@ impl Container {
     ///
     /// # Panics
     /// Unless `0 < amount <= capacity`.
-    #[inline]
+    #[inline(always)]
     pub fn get(&self, amount: f64) -> Get {
         let (ev, pos) = self.0.op(amount, true);
         Get { sh: self.0.clone(), ev: Cell::new(ev), pos, amount }
