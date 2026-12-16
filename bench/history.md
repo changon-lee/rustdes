@@ -296,3 +296,28 @@ jobs         3.377  3.421   +1.3%  +0.8
 store        2.664  2.625   -1.4%  -1.4
 tank         2.688  2.559   -4.8%  -2.0
 ```
+
+### Pop a lone next key straight from the sorted run (kept)
+
+With few future entries (bank, jobs, store, tank keep 2 to 40) nearly every
+pop finds b0 used up, and the times are scattered, so the next key is
+usually held by one entry. The pop called `refill`, which cleared b0, moved
+that one entry from the run into b0, and returned, and the pop then read it
+back. Now the inline pop checks the run's last entry: if its key is below
+the limit and the entry before it has another key, it is popped straight
+from the run and b0 is left empty at the new key (a later push at that time
+goes to b0, behind nothing). Ties and the radix mode still go through
+`refill`. The queue model tests cover the path (pushes at the new time
+right after such a pop).
+
+```text
+workload    before  after   delta     z
+clock        5.595  5.578   -0.3%  +0.6
+handoff      7.276  7.270   -0.1%  +0.0
+conditions  13.808 13.896   +0.6%  +0.6
+interrupts   7.377  7.204   -2.3%  -1.5
+bank         3.545  3.371   -4.9%  -3.0
+jobs         3.417  3.210   -6.1%  -3.5
+store        2.628  2.417   -8.1%  -3.7
+tank         2.595  2.408   -7.2%  -3.8
+```

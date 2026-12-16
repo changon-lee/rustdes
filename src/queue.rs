@@ -336,6 +336,10 @@ impl Adaptive {
     #[inline(always)]
     pub fn pop_before(&mut self, limit: u64) -> Option<Entry> {
         if self.head == self.b0.len() {
+            if let Some(e) = self.pop_run_alone(limit) {
+                self.len -= 1;
+                return Some(e);
+            }
             if !self.refill(limit) {
                 return None;
             }
@@ -346,6 +350,29 @@ impl Adaptive {
         // SAFETY: head < b0.len(), checked above or established by refill.
         let e = unsafe { *self.b0.get_unchecked(self.head) };
         self.head += 1;
+        Some(e)
+    }
+
+    /// With b0 used up and the run in use: if the run's next key is below
+    /// `limit` and no other entry has it, pop that entry straight from the
+    /// run, leaving b0 empty at the new key. The common case of scattered
+    /// times, without a refill call and a trip through b0.
+    #[inline(always)]
+    fn pop_run_alone(&mut self, limit: u64) -> Option<Entry> {
+        let n = self.run.len();
+        if self.radix || n == 0 {
+            return None;
+        }
+        let r = self.run.as_ptr();
+        // SAFETY: n >= 1, and index n - 2 is read only when n >= 2.
+        let e = unsafe { *r.add(n - 1) };
+        if e.key >= limit || (n >= 2 && unsafe { (*r.add(n - 2)).key } == e.key) {
+            return None;
+        }
+        unsafe { self.run.set_len(n - 1) };
+        self.b0.clear();
+        self.head = 0;
+        self.last = e.key;
         Some(e)
     }
 
