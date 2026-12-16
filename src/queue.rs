@@ -337,20 +337,23 @@ impl Adaptive {
         if e.key == self.last {
             put(&mut self.b0, e);
         } else {
-            self.push_later(e);
+            self.push_later(e.key, e.target, e.token);
         }
     }
 
+    /// Slow paths take an entry's fields, not the entry: a 16-byte argument
+    /// goes by reference on Windows x64, and its stack copy was written on
+    /// the fast path too, ahead of the branch.
     #[inline(never)]
-    fn push_later(&mut self, e: Entry) {
-        self.push(e);
+    fn push_later(&mut self, key: u64, target: u32, token: u32) {
+        self.push(Entry { key, target, token });
     }
 
     #[inline(always)]
     fn insert(&mut self, e: Entry) {
         let n = self.run.len();
         if n == SMALL_MAX {
-            return self.to_radix(e);
+            return self.to_radix(e.key, e.target, e.token);
         }
         self.run.reserve(1);
         // SAFETY: capacity > n; slots 0..n are initialized, and the loop writes
@@ -372,7 +375,8 @@ impl Adaptive {
 
     #[cold]
     #[inline(never)]
-    fn to_radix(&mut self, e: Entry) {
+    fn to_radix(&mut self, key: u64, target: u32, token: u32) {
+        let e = Entry { key, target, token };
         self.radix = true;
         let mut run = std::mem::take(&mut self.run);
         // From the end: earliest key first, and equal keys in push order.

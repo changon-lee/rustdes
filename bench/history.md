@@ -715,3 +715,23 @@ tank         2.034  2.084   +2.5%  +1.7
 
 Handoff's misses are on the user's data: the shared `RefCell` and the
 event slot reached through it, which no queue entry names.
+
+### Queue slow paths take an entry's fields (kept)
+
+`push_later` and `to_radix` took an `Entry` by value. On Windows x64 a
+16-byte argument goes by reference, so the push sites built a stack copy
+of the entry, and LLVM wrote it ahead of the fast-path branch: three
+extra stores per push. They now take `(key, target, token)`; the
+signaller's poll goes from 22 stack accesses to 10.
+
+```text
+workload    before  after   delta     z
+clock        4.602  4.477   -2.7%  -1.8
+handoff      5.865  5.866   +0.0%  -0.5
+conditions  10.371 10.163   -2.0%  -2.5
+interrupts   6.657  6.438   -3.3%  -2.3
+bank         3.036  3.074   +1.3%  +1.1
+jobs         2.961  2.936   -0.8%  -1.7
+store        1.997  1.981   -0.8%  -0.2
+tank         2.054  2.052   -0.1%  -0.3
+```
