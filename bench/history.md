@@ -848,3 +848,38 @@ jobs         2.859  2.852   -0.3%  -0.5
 store        2.001  1.999   -0.1%  -0.7
 tank         2.076  2.048   -1.4%  -1.4
 ```
+
+### Rejected: no reset of the current process after a poll
+
+`resume` stored `current = NONE` after every poll. Keeping the process
+current until the run loop runs user code outside a poll (a freed value's
+drop, an interrupt nobody looked at, a failure's panic) or returns saved
+the store, but the clears on those paths cost as much: against the System
+V build, 10 rounds, handoff -0.8% and interrupts +3.2% (z +2.3). Kept from
+it: a test that values and interrupt causes dropped by the run loop see no
+active process, and that `step` and `run_until_event` leave none. Also
+measured: taking an interrupt out of line (a cold call when one is
+pending) cost interrupts 7.5% and bank 2.7%.
+
+### Bucket 0 stores no keys (kept)
+
+Every entry in the adaptive queue's bucket 0 has the key `last`, so b0
+now holds `(target, token)` in 8 bytes, written with one store; a pop
+rebuilds the entry with `last`. The stand-in engine of `examples/micro.rs`
+had put 16-byte entries at +2.5 ns of the 37 ns round. A refill converts
+runs into b0 one entry at a time instead of `extend_from_slice` (a
+`memcpy` call per run of equal keys). Two writes (target, token) against
+one packed u64 write, 10 rounds: store -1.9% (z -2.2), tank -1.6%
+(z -2.0), the rest within 1%: the packed write is kept.
+
+```text
+workload    before  after   delta     z   (against the System V build, 10 rounds;
+clock        4.338  4.291   -1.1%  -0.9    the two-write version; the packed one
+handoff      5.767  5.576   -3.3%  -2.6    measured -2.3% handoff, -1.7%
+conditions  10.190 10.097   -0.9%  -0.9    conditions, -2.1% jobs in a second run)
+interrupts   5.941  5.869   -1.2%  -1.1
+bank         2.919  2.947   +1.0%  +1.7
+jobs         2.859  2.859   -0.0%  -0.5
+store        2.003  2.004   +0.0%  +0.4
+tank         2.046  2.050   +0.2%  +0.0
+```

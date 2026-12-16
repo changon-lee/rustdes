@@ -38,8 +38,33 @@ fn put(v: &mut Vec<Entry>, e: Entry) {
 
 #[cold]
 #[inline(never)]
-fn grow(v: &mut Vec<Entry>) {
+fn grow<T>(v: &mut Vec<T>) {
     v.reserve(1);
+}
+
+/// An entry at the current key, in `Adaptive`'s bucket 0: the key is the
+/// queue's `last`, so it is not stored. Half the bytes of an `Entry`, one
+/// store less per push and one load less per pop.
+#[derive(Clone, Copy)]
+#[repr(C, align(8))]
+struct Now {
+    target: u32,
+    token: u32,
+}
+
+/// `put` for bucket 0.
+#[inline(always)]
+fn put_now(v: &mut Vec<Now>, target: u32, token: u32) {
+    let n = v.len();
+    if n == v.capacity() {
+        grow(v);
+    }
+    // SAFETY: n < capacity.
+    unsafe {
+        let p = v.as_mut_ptr().add(n) as *mut u64;
+        p.write((token as u64) << 32 | target as u64);
+        v.set_len(n + 1);
+    }
 }
 
 /// Map a time (never nan) to a u64 that sorts like the time. -0.0 maps like 0.0.
@@ -247,7 +272,7 @@ impl Radix {
 /// at one time (many processes on one period) cost one bucket choice per run.
 pub(crate) struct Adaptive {
     last: u64,
-    b0: Vec<Entry>,
+    b0: Vec<Now>,
     head: usize,
     run: Vec<Entry>,
     radix: bool,
@@ -305,7 +330,7 @@ impl Adaptive {
         }
         let x = e.key ^ self.last;
         if x == 0 {
-            put(&mut self.b0, e);
+            put_now(&mut self.b0, e.target, e.token);
         } else {
             let i = (63 - x.leading_zeros()) as usize & 63;
             put(&mut self.buckets[i], e);
@@ -322,7 +347,7 @@ impl Adaptive {
         if self.radix {
             self.file(e);
         } else if e.key == self.last {
-            put(&mut self.b0, e);
+            put_now(&mut self.b0, e.target, e.token);
         } else {
             self.insert(e);
         }
@@ -335,7 +360,7 @@ impl Adaptive {
     #[inline(always)]
     pub fn push_now(&mut self, e: Entry) {
         if e.key == self.last {
-            put(&mut self.b0, e);
+            put_now(&mut self.b0, e.target, e.token);
         } else {
             self.push_later(e.key, e.target, e.token);
         }
@@ -419,9 +444,9 @@ impl Adaptive {
             return None;
         }
         // SAFETY: head < b0.len(), checked above or established by refill.
-        let e = unsafe { *self.b0.get_unchecked(self.head) };
+        let n = unsafe { *self.b0.get_unchecked(self.head) };
         self.head += 1;
-        Some(e)
+        Some(Entry { key: self.last, target: n.target, token: n.token })
     }
 
     /// With b0 used up and the run in use: if the run's next key is below
@@ -478,11 +503,12 @@ impl Adaptive {
     pub fn push_front_now(&mut self, e: Entry) {
         debug_assert_eq!(e.key, self.last);
         self.restarts += 1;
+        let n = Now { target: e.target, token: e.token };
         if self.head > 0 {
             self.head -= 1;
-            self.b0[self.head] = e;
+            self.b0[self.head] = n;
         } else {
-            self.b0.insert(0, e);
+            self.b0.insert(0, n);
         }
     }
 
@@ -518,7 +544,7 @@ impl Adaptive {
                     break;
                 }
                 self.run.pop();
-                self.b0.push(e);
+                put_now(&mut self.b0, e.target, e.token);
             }
             return true;
         }
@@ -539,7 +565,10 @@ impl Adaptive {
             let n = rest.iter().position(|e| e.key != first.key).unwrap_or(rest.len());
             let x = first.key ^ min;
             if x == 0 {
-                self.b0.extend_from_slice(&rest[..n]);
+                self.b0.reserve(n);
+                for e in &rest[..n] {
+                    put_now(&mut self.b0, e.target, e.token);
+                }
             } else {
                 let j = (63 - x.leading_zeros()) as usize & 63;
                 self.buckets[j].extend_from_slice(&rest[..n]);
@@ -555,7 +584,9 @@ impl Adaptive {
 
     /// Remove every entry, leaving `last` (and so the clock's floor) alone.
     pub fn drain(&mut self) -> Vec<Entry> {
-        let mut all: Vec<Entry> = self.b0.drain(self.head..).collect();
+        let last = self.last;
+        let mut all: Vec<Entry> =
+            self.b0.drain(self.head..).map(|n| Entry { key: last, target: n.target, token: n.token }).collect();
         self.b0.clear();
         self.head = 0;
         all.append(&mut self.run);

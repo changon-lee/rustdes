@@ -372,6 +372,59 @@ fn active_process_is_the_running_one() {
     assert_eq!(sim.active_process(), None);
 }
 
+#[test]
+fn values_and_interrupt_causes_dropped_by_the_run_loop_see_no_active_process() {
+    // Dropped after a waiter ran in the same step: the waiter is no longer active.
+    struct Probe(Sim, Log<Option<dse::ProcessId>>);
+    impl std::fmt::Debug for Probe {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Probe")
+        }
+    }
+    impl Clone for Probe {
+        fn clone(&self) -> Self {
+            Probe(self.0.clone(), self.1.clone())
+        }
+    }
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            self.1.push(self.0.active_process());
+        }
+    }
+    let sim = Sim::new();
+    let seen = Log::new();
+    let ev = sim.event::<Probe>();
+    let (s, e) = (sim.clone(), ev.clone());
+    let p = sim.process(async move {
+        drop(e.await?); // the waiter's copy: dropped inside the process
+        s.wait(1.0).await?;
+        Ok(())
+    });
+    ev.succeed(Probe(sim.clone(), seen.clone()));
+    drop(ev);
+    assert!(sim.step()); // p starts and waits
+    assert!(sim.step()); // ev fires: p runs, then the slot's value is dropped
+    assert_eq!(seen.get(), [Some(p.id()), None]);
+    assert_eq!(sim.active_process(), None);
+
+    // An interrupt the process never looks at is dropped after its poll.
+    let deaf = sim.process::<(), _>(async {
+        std::future::pending::<()>().await;
+        Ok(())
+    });
+    assert!(sim.step()); // deaf starts
+    deaf.interrupt_with(Probe(sim.clone(), seen.clone()));
+    assert!(sim.step()); // delivered: deaf is polled and ignores it
+    assert_eq!(seen.get(), [Some(p.id()), None, None]);
+    assert_eq!(sim.active_process(), None);
+
+    let q = sim.process(async { Ok(()) });
+    sim.run_until_event(&q).unwrap();
+    assert_eq!(sim.active_process(), None);
+    sim.run();
+    assert_eq!(sim.active_process(), None);
+}
+
 fn ticker(sim: &Sim, period: f64, seen: &Log<f64>) {
     let (s, l) = (sim.clone(), seen.clone());
     sim.process::<(), _>(async move {
