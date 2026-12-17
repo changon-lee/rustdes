@@ -52,6 +52,17 @@ struct Now {
     token: u32,
 }
 
+/// A `Now` as one u64, to store with one write: `target` at the lower
+/// address, as `Now` lays it out, on either byte order.
+#[inline(always)]
+fn now_word(target: u32, token: u32) -> u64 {
+    if cfg!(target_endian = "little") {
+        (token as u64) << 32 | target as u64
+    } else {
+        (target as u64) << 32 | token as u64
+    }
+}
+
 /// Append the leading entries of `es` with key `key` to bucket 0, without
 /// their keys, in one pass with no capacity check per entry. Returns the rest.
 #[inline(always)]
@@ -64,7 +75,7 @@ fn take_now_run<'a>(v: &mut Vec<Now>, es: &'a [Entry], key: u64) -> &'a [Entry] 
         let p = v.as_mut_ptr().add(n) as *mut u64;
         while k < es.len() && es.get_unchecked(k).key == key {
             let e = es.get_unchecked(k);
-            p.add(k).write((e.token as u64) << 32 | e.target as u64);
+            p.add(k).write(now_word(e.target, e.token));
             k += 1;
         }
         v.set_len(n + k);
@@ -82,7 +93,7 @@ fn put_now(v: &mut Vec<Now>, target: u32, token: u32) {
     // SAFETY: n < capacity.
     unsafe {
         let p = v.as_mut_ptr().add(n) as *mut u64;
-        p.write((token as u64) << 32 | target as u64);
+        p.write(now_word(target, token));
         v.set_len(n + 1);
     }
 }
