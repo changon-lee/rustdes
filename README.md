@@ -9,7 +9,8 @@ SimPy bit for bit.
 The library has no dependencies. Every example below runs as a doctest.
 
 ```text
-cargo test --release      # 129 tests, plus the 9 README examples as doctests
+cargo test --release      # 143 tests, plus 13 doctests (the README examples among them)
+cargo +nightly miri test  # the same tests under Miri (see "Checked with Miri")
 python bench/compare.py   # SimPy vs dse-rs on eight workloads (needs simpy 4.0.2)
 ```
 
@@ -276,6 +277,65 @@ let later = sim.process(async move {
 assert_eq!(sim.run_until_event(&later).unwrap(), 13.0);
 ```
 
+### Replications across threads
+
+`replicate(n, threads, f)` runs `f(0)` to `f(n - 1)` on up to `threads`
+threads and returns the results in index order. A `Sim` cannot cross
+threads, so each call of `f` builds its own and returns only what it
+measured. Seed each replication with its index, and the results do not
+depend on the thread count. `threads = 0` uses every hardware thread, and
+`threads = 1` runs everything on the calling thread. If a replication
+panics, `replicate` panics with its index.
+
+```rust
+use dse::{replicate, Sim};
+
+/// One replication: 100 waits drawn from a generator seeded with `seed`.
+fn end_time(seed: usize) -> f64 {
+    let mut x = (seed as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let sim = Sim::new();
+    let s = sim.clone();
+    sim.process(async move {
+        for _ in 0..100 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            s.wait((x % 10) as f64).await?;
+        }
+        Ok(())
+    });
+    sim.run();
+    sim.now()
+}
+
+let ends = replicate(16, 0, end_time);
+assert_eq!(ends, (0..16).map(end_time).collect::<Vec<_>>());
+```
+
+Throughput on an i5-10400 (6 cores, 12 hardware threads) under Windows 10,
+from `examples/replicate.rs`: 1200 replications of the bank model (10
+branches x 2000 customers each), median of 5 rounds. These are totals over
+many runs, not comparable with the single-run SimPy table below.
+
+```text
+threads   reps/s  speedup  ms/rep/thread    one thread per core: reps/s  speedup
+      1      253     1.00          3.95                             252     1.00
+      2      475     1.88          4.21                             496     1.97
+      4      879     3.48          4.55                             997     3.95
+      6     1260     4.98          4.76                            1443     5.72
+     12     1859     7.35          6.45                               -        -
+```
+
+The results are the same for every thread count. Left to the Windows
+scheduler, six threads give 5.0x, because it often runs two of them on the
+two hardware threads of one core. Restricted to one hardware thread per
+core (`start /affinity 555`), six threads give 5.7x, near the 5.9x of a
+control that only spins in registers. Twelve threads put two on every core
+and add 29% over six on their own cores. A replication a tenth the size
+(0.06 MB of heap instead of 0.60 MB, small enough for a core's 256 KB L2)
+scales like the full one, 4.9x at six threads, so the shared cache and
+memory are not the limit.
+
 ## Semantics and deviations
 
 The reference behavior is dse's README and tests; these points are where Rust
@@ -304,7 +364,12 @@ makes dse-rs differ, or where the choice is worth knowing.
 - A `FilterStore` filter runs while the store is borrowed: calling the same
   store from inside a filter panics.
 - The simulation is single-threaded (`Rc`, not `Send`). Run independent
-  simulations on separate threads.
+  simulations on separate threads, for example with `replicate`.
+- Awaiting an `Event<T>` or a `Process<T>` clones the value without
+  holding a reference into the engine's tables, so a `Clone` impl may call
+  into the simulation. A small value (up to 16 bytes) is cloned from a
+  bitwise copy of it, so a write that `T::clone` makes to `self` through a
+  `Cell` changes only that copy.
 
 ## Design
 
@@ -315,7 +380,8 @@ makes dse-rs differ, or where the choice is worth knowing.
   process lives in a slab slot (`u32` index) with a token that every new wait
   bumps; queue entries and event waiters carry the token they were made with,
   so a cancelled wait goes stale without being removed. Future memory is
-  carved in order from chunks and reused by size class. A poll uses the
+  carved in order from chunks and reused by size class; a future no class
+  serves gets a block of its own layout, also kept for reuse. A poll uses the
   System V calling convention on x86-64 (`extern "sysv64-unwind"`), as does
   every engine function between the public API and a poll: on Windows it
   leaves nine scratch registers instead of seven, so a resume saves fewer.
@@ -350,6 +416,74 @@ surroundings, not the ranking. A fourth variant, a sorted run for up to 64
 entries in front of the radix heap, lost on store, tank and bank (3.80, 4.01
 and 4.66 ms against 3.39, 3.62 and 4.03) and was dropped. Rebuild any variant
 with `--features queue-radix|queue-binary|queue-quad`.
+
+## Checked with Miri
+
+[Miri](https://github.com/rust-lang/miri) runs the tests in an interpreter
+that stops at undefined behavior: a read of freed memory, a call through a
+pointer without provenance, a reference used after another one invalidated
+it. At exit it also reports memory that was never freed. CI runs the whole
+suite (unit tests, integration tests, and doctests, this README's examples
+among them) on nightly, once under each of Miri's two aliasing models:
+
+```text
+cargo +nightly miri test --target x86_64-unknown-linux-gnu --no-fail-fast
+MIRIFLAGS=-Zmiri-tree-borrows cargo +nightly miri test --target x86_64-unknown-linux-gnu --no-fail-fast
+```
+
+On a six-core desktop a run takes about 6 minutes under Stacked Borrows
+and 12 under Tree Borrows. Three tests are cut down under Miri. The queue
+model test takes 800 steps instead of 60,000 and leaves out the binary
+and 4-ary heaps (safe code, behind cargo features), the heaps' order test
+is skipped, and the many-futures test spawns 300 futures instead of 3000.
+
+Miri found the following. Each is fixed, and for each a test failed
+before the fix.
+
+- An event value's drop function was stored as an integer and called
+  through a pointer made from it. That pointer has no provenance, so the
+  call was undefined behavior for every event value with a destructor.
+- A process future that the task pool does not serve (over 4096 bytes,
+  aligned over 16, or zero-sized) was freed inside the call that polled
+  it, while that call still held it as `&mut`. For an `Unpin` future that
+  is undefined behavior. A zero-sized future was also freed without ever
+  being allocated, and a unit struct future that returns crashed the
+  process on Windows.
+- Awaiting an event cloned its value through a reference into the event
+  table. A `Clone` that makes events can grow that table and free the
+  memory being read. A `Clone` of a handle (an event that carries an event)
+  broke the aliasing rules.
+- `run_until_event` borrowed the engine state, then, for an operation that
+  had settled at once, called into the engine to make the operation's
+  event. That second call invalidated the first borrow, an error under
+  Stacked Borrows.
+- A simulation dropped after a panic out of `run` could leak. If a process
+  had panicked, its processes and everything they held were never dropped.
+  After an unhandled failure, or after `any_of` or `all_of` panicked on
+  another simulation's event, an event slot kept its count on the engine,
+  so the engine was never freed.
+- On big-endian targets, the queue swapped the target and the token of
+  entries at the current time. This is a wrong result, not undefined
+  behavior. Miri found it running the tests for `s390x-unknown-linux-gnu`.
+
+What Miri does not cover:
+
+- Code that the tests do not run. Miri checks the executions it sees, not
+  every input.
+- Targets other than x86-64 Linux, in CI. The engine has no
+  Windows-specific code. Its x86-64-only parts, the prefetch hint (a no-op
+  under Miri) and the System V calling convention, run under Miri on the
+  Linux target. Locally, Miri also passed the library, core, memory,
+  replicate and stores tests on `aarch64-unknown-linux-gnu`, where those
+  parts compile out; the library, core, memory and stores tests on
+  `s390x-unknown-linux-gnu`, which is big-endian; and the core, memory and
+  replicate tests on `x86_64-pc-windows-gnu`. CI runs the native tests on
+  macOS (ARM) and Windows.
+- Thread schedules. `replicate` has no unsafe code, and Miri runs its tests
+  under one seeded schedule.
+- The examples. The benchmark workloads run natively, where
+  `bench/check.py` checks their results, and the profiler in
+  `examples/bench.rs` calls the Win32 thread API.
 
 ## Building on Windows with the GNU toolchain
 
@@ -485,5 +619,8 @@ engine pointer.
 - `bench/stalls.py`: likely store-forwarding stalls in the bench binary.
 - `examples/micro.rs`: engine micro-costs per unit, and a stand-in handoff
   engine with dse's features switched on one at a time.
+- `examples/replicate.rs`: `replicate` throughput by thread count on the
+  bank workload, next to a spin-only control (the table in "Replications
+  across threads").
 - `bench/history.md`: the baseline and final tables, and every change tried
   with its numbers.

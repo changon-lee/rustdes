@@ -1146,3 +1146,51 @@ tank             3.44     69.5       2.10    115.3       2.02    117.3
 Handoff has the least margin: its SimPy median moved between 565 and 596 ms
 across this round's runs, so 5.30-5.39 ms is 105x at worst and 110x at best.
 
+
+## After the Miri fixes
+
+The fixes for what Miri found (see "Checked with Miri" in the README) leave
+the run loop and the polls as they were. In clock, the hottest workload for
+them, `run_before` and the process's `poll_task` compile to the same
+instructions as before, except that `State`'s fields after the task pool
+sit 24 bytes further on (the pool's new list of blocks no size class
+serves). The default build still measures clock slower, `bench/ab.py`
+with 30 rounds, base `a41156d`:
+
+```text
+workload    base   fixes   delta     z
+clock      3.812   3.954   +3.7%  +4.7
+handoff    5.335   5.349   +0.3%  +0.4
+conditions 9.523   9.634   +1.2%  +1.8
+interrupts 5.557   5.531   -0.5%  +0.0
+bank       2.918   2.911   -0.2%  -0.4
+jobs       2.812   2.789   -0.8%  -0.8
+store      1.989   2.013   +1.2%  +1.6
+tank       2.039   2.008   -1.5%  -2.5
+```
+
+That is placement. Clock against base, commit by commit (20 rounds):
++0.9%, +1.1%, +0.7% and +0.2% for the first four fixes, then +3.0% for
+"Free a simulation that is dropped after a panic". Its three hottest
+functions in clock (`poll_task`, `run_before`, `Adaptive::refill`) are the
+same instructions as one commit earlier, moved by 16 to 432 bytes. Every
+later commit keeps them the same instructions at the same addresses, and
+measures +5.0% (the byte-order commit) and +3.7% (all of them). Built
+both ways with `-C llvm-args=-x86-branches-within-32B-boundaries`, as in
+"Count the engine in event slots only once its owner is gone" above, the
+fixes cost nothing measurable:
+
+```text
+workload    base   fixes   delta     z     (both with 32B branch alignment)
+clock      3.913   3.884   -0.7%  -1.4
+handoff    5.505   5.442   -1.1%  -3.1
+conditions 9.629   9.627   -0.0%  +0.2
+interrupts 5.581   5.595   +0.3%  +1.1
+bank       2.955   2.958   +0.1%  +0.9
+jobs       2.860   2.798   -2.2%  -3.6
+store      2.014   1.989   -1.2%  -2.5
+tank       2.195   2.188   -0.3%  -0.4
+```
+
+`bench/check.py` gives the same results as `bench/expected.json` for all
+sixteen workload and style pairs.
