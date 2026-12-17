@@ -79,6 +79,25 @@ impl Sim {
     }
 }
 
+impl Sim {
+    /// Run `f`, which polls processes. If it unwinds (a process panicked, or
+    /// a failure went unhandled), the engine is put back outside any process,
+    /// so that dropping the simulation still drops its processes.
+    #[inline(always)]
+    fn running<R>(&self, f: impl FnOnce() -> R) -> R {
+        struct Unwinding<'a>(&'a Inner);
+        impl Drop for Unwinding<'_> {
+            fn drop(&mut self) {
+                self.0.unwound();
+            }
+        }
+        let guard = Unwinding(&self.inner);
+        let r = f();
+        std::mem::forget(guard);
+        r
+    }
+}
+
 impl fmt::Debug for Sim {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Sim {{ now: {} }}", self.now())
@@ -116,7 +135,7 @@ impl Sim {
     /// When called from inside a process.
     pub fn step(&self) -> bool {
         self.inner.assert_outside_process();
-        self.inner.step_one()
+        self.running(|| self.inner.step_one())
     }
 
     /// Run until the queue is empty.
@@ -124,10 +143,11 @@ impl Sim {
     /// # Panics
     /// When called from inside a process, and when an event or process fails
     /// with nothing waiting for it (see `Event::fail`). The panic propagates
-    /// out of `run`; the simulation should not be used afterwards.
+    /// out of `run`; the simulation should not be used afterwards, but may be
+    /// dropped, which drops its processes.
     pub fn run(&self) {
         self.inner.assert_outside_process();
-        self.inner.run_before(u64::MAX);
+        self.running(|| self.inner.run_before(u64::MAX));
     }
 
     /// Process every entry before `time`, then set the clock to `time`.
@@ -138,7 +158,7 @@ impl Sim {
         self.inner.assert_outside_process();
         assert!(time >= self.now(), "dse: run_until({time}) is before now ({})", self.now());
         let limit = queue::key(time);
-        self.inner.run_before(limit);
+        self.running(|| self.inner.run_before(limit));
         self.inner.set_now(time);
     }
 
@@ -156,7 +176,8 @@ impl Sim {
         // there, which reaches the engine, so it must not run while `st()` is borrowed.
         let slot = event.slot();
         self.inner.st().ev(slot).defused = true;
-        assert!(self.inner.run_until_processed(slot), "dse: the queue ran empty before the event was processed");
+        let processed = self.running(|| self.inner.run_until_processed(slot));
+        assert!(processed, "dse: the queue ran empty before the event was processed");
         self.inner.outcome(slot).map(|()| event.output())
     }
 

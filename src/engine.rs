@@ -679,6 +679,18 @@ impl Inner {
         self.st().queue.peek_key().map_or(f64::INFINITY, queue::time)
     }
 
+    /// A run unwound, out of a poll or an unhandled failure: no process is
+    /// being polled any more, and no run is going on.
+    #[cold]
+    pub(crate) fn unwound(&self) {
+        let st = self.st();
+        st.current = NONE;
+        st.batch = false;
+        st.settle = false;
+        let interrupt = st.interrupt.take();
+        drop(interrupt); // may run user code: after the last use of `st`
+    }
+
     pub(crate) fn assert_outside_process(&self) {
         assert!(self.st().current == NONE, "dse: cannot run the simulation from inside a process");
     }
@@ -777,7 +789,9 @@ impl Inner {
         }
     }
 
-    /// Panic for a failed event that nothing waited for, unless it was defused.
+    /// Panic for a failed event that nothing waited for, unless it was
+    /// defused. Before the panic it gives back the queue's reference, which
+    /// `fire` would have, so that dropping the simulation afterwards frees it.
     #[cold]
     fn unhandled(&self, ev: u32) {
         let s = self.st().ev(ev);
@@ -788,6 +802,7 @@ impl Inner {
         // A clone (no user code) to format: formatting runs the cause's
         // `Debug`, which must not run while the slot is borrowed.
         let err = unsafe { s.value.get::<Error>() }.clone();
+        self.release(ev);
         panic!("dse: {what} failed and nothing waited for it: {err}");
     }
 

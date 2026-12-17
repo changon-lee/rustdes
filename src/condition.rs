@@ -83,9 +83,10 @@ impl<W: Waitable> EventSet for Vec<W> {
 /// Build the condition's event: trigger it now if its outcome is already
 /// decided, else register it on the children still to come. The usual case,
 /// no child processed yet, registers on every child; the rest is out of line.
+/// The event is made after the children are checked, so a foreign child's
+/// panic leaves nothing behind.
 #[inline]
 pub(crate) fn new_condition<S: EventSet>(inner: &Inner, set: &S, all: bool) -> u32 {
-    let ev = inner.alloc_event(if all { EvKind::AllOf } else { EvKind::AnyOf }, 1);
     let (mut count, mut processed) = (0u32, false);
     set.each(|eng, child| {
         if !std::ptr::eq(eng, inner) {
@@ -94,6 +95,7 @@ pub(crate) fn new_condition<S: EventSet>(inner: &Inner, set: &S, all: bool) -> u
         count += 1;
         processed |= inner.state(child) == EvState::Processed;
     });
+    let ev = inner.alloc_event(if all { EvKind::AllOf } else { EvKind::AnyOf }, 1);
     if processed || count == 0 {
         decide_condition(inner, set, all, ev);
     } else {

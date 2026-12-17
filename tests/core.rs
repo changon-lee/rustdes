@@ -191,6 +191,38 @@ fn a_panic_in_a_process_propagates_out_of_run_step_and_run_until_event() {
 }
 
 #[test]
+fn dropping_a_simulation_after_a_process_panicked_drops_its_processes() {
+    let marker = Rc::new(());
+    let sim = Sim::new();
+    let (s, m) = (sim.clone(), marker.clone());
+    sim.process::<(), _>(async move {
+        let _keep = m;
+        s.wait(10.0).await?;
+        Ok(())
+    });
+    let s = sim.clone();
+    sim.process::<(), _>(async move {
+        s.wait(1.0).await?;
+        panic!("user code broke");
+    });
+    assert!(panic_message(|| sim.run()).contains("user code broke"));
+    drop(sim);
+    assert_eq!(Rc::strong_count(&marker), 1);
+}
+
+#[test]
+fn dropping_a_simulation_after_an_unhandled_failure_drops_the_failure() {
+    #[derive(Debug)]
+    struct Held(#[allow(dead_code)] Rc<()>);
+    let marker = Rc::new(());
+    let sim = Sim::new();
+    sim.event::<()>().fail(Held(marker.clone()));
+    assert!(panic_message(|| sim.run()).contains("nothing waited"));
+    drop(sim);
+    assert_eq!(Rc::strong_count(&marker), 1);
+}
+
+#[test]
 fn a_defused_failed_event_does_not_panic() {
     let sim = Sim::new();
     let ev = sim.event::<()>();
