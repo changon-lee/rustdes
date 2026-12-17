@@ -152,9 +152,12 @@ impl Sim {
         self.inner.assert_outside_process();
         assert!(std::ptr::eq(event.engine(), &*self.inner), "dse: the event belongs to another simulation");
         // run_until_event is the event's waiter: its failure is returned, not a panic.
-        self.inner.st().ev(event.slot()).defused = true;
-        assert!(self.inner.run_until_processed(event.slot()), "dse: the queue ran empty before the event was processed");
-        self.inner.outcome(event.slot()).map(|()| event.output())
+        // `slot()` first: an operation that settled at once makes its event
+        // there, which reaches the engine, so it must not run while `st()` is borrowed.
+        let slot = event.slot();
+        self.inner.st().ev(slot).defused = true;
+        assert!(self.inner.run_until_processed(slot), "dse: the queue ran empty before the event was processed");
+        self.inner.outcome(slot).map(|()| event.output())
     }
 
     /// Start a process. It first runs at the current time, after the entries
