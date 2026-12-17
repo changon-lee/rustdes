@@ -13,6 +13,7 @@ mod engine;
 mod error;
 mod event;
 mod queue;
+mod replicate;
 mod value;
 
 pub mod container;
@@ -27,6 +28,7 @@ pub use condition::{AllOf, AnyOf, EventSet};
 pub use container::Container;
 pub use error::{Error, Failure, Interrupt, Preempted, ProcessId, ResourceId};
 pub use event::{Event, Process, Sleep, Wait, Waitable};
+pub use replicate::replicate;
 pub use resource::{PreemptiveResource, PriorityResource, Request, Resource};
 pub use store::{FilterStore, PriorityStore, Store};
 
