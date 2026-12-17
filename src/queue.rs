@@ -852,7 +852,9 @@ mod tests {
         order(|q: &mut Adaptive, e| q.push(e), |q, l| q.pop_before(l), &mut q);
     }
 
+    // The heaps are safe code, and slow to interpret: Miri checks the radix queues.
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn heaps_pop_in_time_then_push_order() {
         let mut q = DHeap::<2>::new(key(0.0));
         order(|q: &mut DHeap<2>, e| q.push(e), |q, l| q.pop_before(l), &mut q);
@@ -880,8 +882,11 @@ mod tests {
         let mut model: Vec<(u64, u32)> = Vec::new(); // (key, seq), kept sorted
         let mut now = 0.0f64;
         let mut seq = 0u32;
-        for step in 0..60_000u32 {
-            let phase = (step / 3000) % 4; // grow, mixed, shrink, mixed
+        // Miri runs two short rounds of the four phases, in which the
+        // adaptive queue still outgrows its sorted run.
+        let (steps, phase_len, drain_every) = if cfg!(miri) { (800, 100, 400) } else { (60_000, 3000, 20_000) };
+        for step in 0..steps {
+            let phase = (step / phase_len) % 4; // grow, mixed, shrink, mixed
             let pushes = match phase {
                 0 => 3,
                 2 => 0,
@@ -911,7 +916,7 @@ mod tests {
                     now = time(want.unwrap().0);
                 }
             }
-            if step % 20_000 == 19_999 {
+            if step % drain_every == drain_every - 1 {
                 let mut all: Vec<(u64, u32)> = drain(&mut q).iter().map(|e| (e.key, e.target)).collect();
                 all.sort();
                 assert_eq!(all, model);
@@ -924,8 +929,10 @@ mod tests {
     #[test]
     fn every_queue_matches_a_sorted_list() {
         model(Radix::new(key(0.0)), |q, e| q.push(e), |q, l| q.pop_before(l), |q| q.peek_key(), |q| q.drain());
-        model(DHeap::<2>::new(key(0.0)), |q, e| q.push(e), |q, l| q.pop_before(l), |q| q.peek_key(), |q| q.drain());
-        model(DHeap::<4>::new(key(0.0)), |q, e| q.push(e), |q, l| q.pop_before(l), |q| q.peek_key(), |q| q.drain());
+        if !cfg!(miri) {
+            model(DHeap::<2>::new(key(0.0)), |q, e| q.push(e), |q, l| q.pop_before(l), |q| q.peek_key(), |q| q.drain());
+            model(DHeap::<4>::new(key(0.0)), |q, e| q.push(e), |q, l| q.pop_before(l), |q| q.peek_key(), |q| q.drain());
+        }
         model(Adaptive::new(key(0.0)), |q, e| q.push(e), |q, l| q.pop_before(l), |q| q.peek_key(), |q| q.drain());
     }
 

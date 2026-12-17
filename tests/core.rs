@@ -654,7 +654,7 @@ fn dropping_the_simulation_drops_its_pending_processes() {
 
 #[test]
 fn many_live_futures_of_many_sizes_keep_their_own_state() {
-    // Thousands of futures of 16 to 4100 bytes alive at once, some finishing
+    // Thousands (Miri: hundreds) of futures of 16 to 4100 bytes alive at once, some finishing
     // and their memory serving later ones: each still sees only its own data.
     fn spawn<const N: usize>(sim: &Sim, k: u64, bad: &Rc<std::cell::Cell<u32>>) {
         let (s, bad) = (sim.clone(), bad.clone());
@@ -678,7 +678,8 @@ fn many_live_futures_of_many_sizes_keep_their_own_state() {
     }
     let sim = Sim::new();
     let bad = Rc::new(std::cell::Cell::new(0));
-    for k in 0..3000u64 {
+    let futures = if cfg!(miri) { 300 } else { 3000 };
+    for k in 0..futures {
         match k % 6 {
             0 => spawn::<1>(&sim, k, &bad),
             1 => spawn::<5>(&sim, k, &bad),
