@@ -145,8 +145,10 @@ pub(crate) trait Task {
 impl<T: 'static, F: Future<Output = Result<T, Error>>> Task for F {
     sysv! {
         /// Poll once. When the future returns, its process is retired and the
-        /// future dropped and its memory given back here, where its type (so its
-        /// size class, and the drop of a finished async block: nothing) is known.
+        /// future dropped and its block given back to the pool here, where its
+        /// type (so its size class, and the drop of a finished async block:
+        /// nothing) is known. The pool frees no memory while a simulation
+        /// runs: `self` must stay allocated until this call returns.
         #[inline]
         fn poll_task(mut self: Pin<&mut Self>, inner: &Inner, ev: u32) -> bool {
             let mut cx = Context::from_waker(Waker::noop());
@@ -159,7 +161,7 @@ impl<T: 'static, F: Future<Output = Result<T, Error>>> Task for F {
                     unsafe {
                         let p = Pin::get_unchecked_mut(self) as *mut F;
                         std::ptr::drop_in_place(p);
-                        free_task_memory::<F>(inner, p);
+                        inner.st().pool.give(Layout::new::<F>(), NonNull::new_unchecked(p.cast()));
                     }
                     true
                 }
@@ -169,25 +171,23 @@ impl<T: 'static, F: Future<Output = Result<T, Error>>> Task for F {
     }
 }
 
-/// Give back the memory of a dropped task of type F.
-unsafe fn free_task_memory<F>(inner: &Inner, p: *mut F) {
-    match TaskPool::class(Layout::new::<F>()) {
-        Some(class) => inner.st().pool.give(class, NonNull::new(p.cast()).unwrap()),
-        None => unsafe { std::alloc::dealloc(p.cast(), Layout::new::<F>()) },
-    }
-}
-
 /// Memory for process futures: blocks carved in order from chunks, and kept
 /// by size class for later spawns when their futures finish. The system
 /// allocator is slow next to a simulation step (on Windows a spawn and its
 /// free cost more than the rest of a short process's life), so a block costs
 /// no allocator call, and a simulation's blocks are freed with a few chunks.
+/// A future no class serves (over `POOL_MAX` bytes, aligned over `POOL_STEP`,
+/// or zero-sized) gets its own block, kept by layout when it finishes.
+/// Nothing is freed before the pool is dropped.
 struct TaskPool {
     classes: Vec<Vec<NonNull<u8>>>,
     /// The unused end of the newest chunk.
     next: *mut u8,
     end: *mut u8,
     chunks: Vec<(NonNull<u8>, Layout)>,
+    /// Blocks given back that no class serves, by layout: few layouts, one
+    /// per future type that big or that aligned.
+    big: Vec<(Layout, Vec<NonNull<u8>>)>,
 }
 
 const POOL_STEP: usize = 16;
@@ -198,7 +198,31 @@ const CHUNK_MAX: usize = 256 * 1024;
 
 impl TaskPool {
     fn new() -> Self {
-        TaskPool { classes: Vec::new(), next: std::ptr::null_mut(), end: std::ptr::null_mut(), chunks: Vec::new() }
+        TaskPool {
+            classes: Vec::new(),
+            next: std::ptr::null_mut(),
+            end: std::ptr::null_mut(),
+            chunks: Vec::new(),
+            big: Vec::new(),
+        }
+    }
+
+    /// A block for a future of `layout`.
+    #[inline(always)]
+    fn alloc(&mut self, layout: Layout) -> NonNull<u8> {
+        match Self::class(layout) {
+            Some(class) => self.take(class),
+            None => self.take_big(layout),
+        }
+    }
+
+    /// Give back the block of a dropped future of `layout`.
+    #[inline(always)]
+    fn give(&mut self, layout: Layout, block: NonNull<u8>) {
+        match Self::class(layout) {
+            Some(class) => self.give_class(class, block),
+            None => self.give_big(layout, block),
+        }
     }
 
     /// The class of a layout the pool serves, or None.
@@ -239,37 +263,64 @@ impl TaskPool {
     }
 
     #[inline]
-    fn give(&mut self, class: usize, block: NonNull<u8>) {
+    fn give_class(&mut self, class: usize, block: NonNull<u8>) {
         if self.classes.len() <= class {
             self.classes.resize_with(class + 1, Vec::new);
         }
         self.classes[class].push(block);
     }
+
+    #[cold]
+    #[inline(never)]
+    fn take_big(&mut self, layout: Layout) -> NonNull<u8> {
+        if let Some(b) = self.big.iter_mut().find(|b| b.0 == layout).and_then(|b| b.1.pop()) {
+            return b;
+        }
+        if layout.size() == 0 {
+            // A zero-sized future needs no memory, only an aligned address.
+            return NonNull::new(std::ptr::without_provenance_mut(layout.align())).unwrap();
+        }
+        // SAFETY: the size is not zero.
+        NonNull::new(unsafe { std::alloc::alloc(layout) }).unwrap_or_else(|| std::alloc::handle_alloc_error(layout))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn give_big(&mut self, layout: Layout, block: NonNull<u8>) {
+        if layout.size() == 0 {
+            return;
+        }
+        match self.big.iter_mut().find(|b| b.0 == layout) {
+            Some(b) => b.1.push(block),
+            None => self.big.push((layout, vec![block])),
+        }
+    }
 }
 
 impl Drop for TaskPool {
     fn drop(&mut self) {
+        for (layout, blocks) in &self.big {
+            for b in blocks {
+                // SAFETY: allocated by `take_big` with this layout.
+                unsafe { std::alloc::dealloc(b.as_ptr(), *layout) };
+            }
+        }
         for &(p, layout) in &self.chunks {
             unsafe { std::alloc::dealloc(p.as_ptr(), layout) };
         }
     }
 }
 
-/// Drop a task and return its memory: to the pool if it came from there.
+/// Drop a task and give its block back to the pool.
 /// Runs user destructors, so the caller must hold no `&mut State`.
 unsafe fn free_task(inner: &Inner, t: NonNull<dyn Task>) {
     let layout = Layout::for_value(unsafe { t.as_ref() });
-    match TaskPool::class(layout) {
-        Some(class) => {
-            unsafe { std::ptr::drop_in_place(t.as_ptr()) };
-            inner.st().pool.give(class, t.cast());
-        }
-        None => drop(unsafe { Box::from_raw(t.as_ptr()) }),
-    }
+    unsafe { std::ptr::drop_in_place(t.as_ptr()) };
+    inner.st().pool.give(layout, t.cast());
 }
 
 struct ProcSlot {
-    /// A leaked `Box<dyn Task>`; `None` when the slot is free.
+    /// The future, in a block from `State::pool`; `None` when the slot is free.
     task: Option<NonNull<dyn Task>>,
     /// Bumped by every new wait, every cancelled one, and when the slot is
     /// freed. Queue entries and event waiters carry the token they were made
@@ -482,11 +533,9 @@ impl Drop for State {
         for p in &mut self.procs {
             if let Some(t) = p.task.take() {
                 let layout = Layout::for_value(unsafe { t.as_ref() });
-                match TaskPool::class(layout) {
-                    // The block's memory goes with the pool's chunks, dropped after this.
-                    Some(_) => unsafe { std::ptr::drop_in_place(t.as_ptr()) },
-                    None => drop(unsafe { Box::from_raw(t.as_ptr()) }),
-                }
+                unsafe { std::ptr::drop_in_place(t.as_ptr()) };
+                // The pool, dropped after this, frees the block.
+                self.pool.give(layout, t.cast());
             }
         }
     }
@@ -1134,14 +1183,10 @@ impl Inner {
 
     /// Start a process; it first runs at the current time, through the queue.
     pub(crate) fn spawn<F: Task + 'static>(&self, future: F) -> (u32, ProcessId) {
-        let task: NonNull<dyn Task> = match TaskPool::class(Layout::new::<F>()) {
-            Some(class) => {
-                let block = self.st().pool.take(class).cast::<F>();
-                unsafe { block.write(future) };
-                block
-            }
-            None => NonNull::from(Box::leak(Box::new(future))),
-        };
+        let block = self.st().pool.alloc(Layout::new::<F>()).cast::<F>();
+        // SAFETY: a block of F's layout, unused.
+        unsafe { block.write(future) };
+        let task: NonNull<dyn Task> = block;
         let ev = self.alloc_event(EvKind::Process, 2);
         let st = self.st();
         st.next_id += 1;
