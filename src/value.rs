@@ -11,13 +11,21 @@ type Buf = [usize; 2];
 /// `tag` says what the buffer holds: nothing (`EMPTY_TAG`), a value with no
 /// drop glue (`PLAIN_TAG`), or a value whose drop function is the tag itself.
 /// So freeing a slot that held a plain value (a number, a unit) calls nothing.
+/// The tag is a pointer, not an integer, so a drop function keeps its
+/// provenance and can be called again.
 pub(crate) struct ValueBox {
     buf: MaybeUninit<Buf>,
-    tag: usize,
+    tag: *const (),
 }
 
-const EMPTY_TAG: usize = 0;
-const PLAIN_TAG: usize = 1;
+const EMPTY_TAG: *const () = std::ptr::null();
+const PLAIN_TAG: *const () = std::ptr::without_provenance(1);
+
+/// Whether `tag` is a drop function (above `PLAIN_TAG`).
+#[inline(always)]
+fn has_drop(tag: *const ()) -> bool {
+    tag.addr() > PLAIN_TAG.addr()
+}
 
 const fn inline<T>() -> bool {
     size_of::<T>() <= size_of::<Buf>() && align_of::<T>() <= align_of::<Buf>()
@@ -47,11 +55,11 @@ impl ValueBox {
             if inline::<T>() {
                 p.cast::<T>().write(v);
                 let d: unsafe fn(*mut Buf) = drop_inline::<T>;
-                self.tag = if std::mem::needs_drop::<T>() { d as usize } else { PLAIN_TAG };
+                self.tag = if std::mem::needs_drop::<T>() { d as *const () } else { PLAIN_TAG };
             } else {
                 p.cast::<Box<T>>().write(Box::new(v));
                 let d: unsafe fn(*mut Buf) = drop_boxed::<T>;
-                self.tag = d as usize;
+                self.tag = d as *const ();
             }
         }
     }
@@ -78,7 +86,7 @@ impl ValueBox {
     /// Whether emptying the box must run a drop function.
     #[inline(always)]
     pub fn needs_drop(&self) -> bool {
-        self.tag > PLAIN_TAG
+        has_drop(self.tag)
     }
 
     /// Empty a box whose value (if any) has no drop glue.
@@ -94,13 +102,13 @@ impl ValueBox {
     #[inline(always)]
     pub fn clear(&mut self) -> Option<ValueBox> {
         let tag = std::mem::replace(&mut self.tag, EMPTY_TAG);
-        (tag > PLAIN_TAG).then(|| ValueBox { buf: self.buf, tag })
+        has_drop(tag).then(|| ValueBox { buf: self.buf, tag })
     }
 }
 
 impl Drop for ValueBox {
     fn drop(&mut self) {
-        if self.tag > PLAIN_TAG {
+        if has_drop(self.tag) {
             // SAFETY: a tag above PLAIN_TAG is the drop function of the value put.
             let d: unsafe fn(*mut Buf) = unsafe { std::mem::transmute(self.tag) };
             unsafe { d(self.buf.as_mut_ptr()) }
