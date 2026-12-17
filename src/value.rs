@@ -4,7 +4,7 @@
 //! Typed handles (`Event<T>`, `Process<T>`, store gets) know T and are the only
 //! callers of `get`/`take`, always with the type their slot was filled with.
 
-use std::mem::{MaybeUninit, align_of, size_of};
+use std::mem::{ManuallyDrop, MaybeUninit, align_of, size_of};
 
 type Buf = [usize; 2];
 
@@ -71,6 +71,26 @@ impl ValueBox {
         debug_assert!(self.tag != EMPTY_TAG);
         let p = self.buf.as_ptr();
         unsafe { if inline::<T>() { &*p.cast::<T>() } else { &**p.cast::<Box<T>>() } }
+    }
+
+    /// A clone of the T in the box at `this`. `T::clone` is user code, which
+    /// may reach the simulation and grow its event table, moving the box; so
+    /// the box is read first and not referenced while the clone runs. An
+    /// inline value is cloned from a bitwise copy, which is then forgotten; a
+    /// boxed one where it is, in its own block, which does not move.
+    ///
+    /// # Safety
+    /// The box holds a T, and keeps it (its event stays alive) while the clone runs.
+    #[inline(always)]
+    pub unsafe fn clone_out<T: Clone>(this: *const ValueBox) -> T {
+        let p = unsafe { &raw const (*this).buf }.cast::<u8>();
+        if inline::<T>() {
+            let copy = ManuallyDrop::new(unsafe { p.cast::<T>().read() });
+            T::clone(&copy)
+        } else {
+            let b = unsafe { p.cast::<*const T>().read() };
+            unsafe { (*b).clone() }
+        }
     }
 
     /// # Safety

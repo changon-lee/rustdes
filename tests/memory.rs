@@ -1,10 +1,11 @@
-//! Process futures that stress how the engine holds them: futures the
-//! task pool does not serve.
+//! Process futures and event values that stress how the engine holds them:
+//! futures the task pool does not serve, and values whose `clone` runs code
+//! that reaches the simulation while the value is being read.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use dse::Sim;
+use dse::{Event, Sim};
 
 #[test]
 fn a_process_too_big_for_the_pool_runs_and_returns() {
@@ -88,4 +89,61 @@ fn an_over_aligned_process_gets_aligned_memory() {
     });
     sim.run();
     assert_eq!(p.value().unwrap().unwrap(), (true, 3));
+}
+
+#[test]
+fn an_event_can_carry_another_event() {
+    let sim = Sim::new();
+    let mailbox = sim.event::<Event<u32>>();
+    let (s, m) = (sim.clone(), mailbox.clone());
+    sim.process(async move {
+        let reply = (&m).await?; // a clone of the handle in the event
+        s.wait(1.0).await?;
+        reply.succeed(42);
+        Ok(())
+    });
+    let (s, reply) = (sim.clone(), sim.event::<u32>());
+    let client = sim.process(async move {
+        mailbox.succeed(reply.clone());
+        let v = reply.await?;
+        Ok((v, s.now()))
+    });
+    sim.run();
+    assert_eq!(client.value().unwrap().unwrap(), (42, 1.0));
+}
+
+/// A value whose `clone` makes events, so the engine's event table grows
+/// (and may move) while the value is being cloned out of its event.
+struct Grows(Rc<GrowCtx>);
+
+struct GrowCtx {
+    sim: Sim,
+    made: RefCell<Vec<Event<()>>>,
+}
+
+impl Clone for Grows {
+    fn clone(&self) -> Self {
+        for _ in 0..100 {
+            self.0.made.borrow_mut().push(self.0.sim.event());
+        }
+        Grows(self.0.clone())
+    }
+}
+
+#[test]
+fn a_value_whose_clone_makes_events_can_be_awaited() {
+    let sim = Sim::new();
+    let ctx = Rc::new(GrowCtx { sim: sim.clone(), made: RefCell::new(Vec::new()) });
+    let ev = sim.event::<Grows>();
+    let e = ev.clone();
+    let p = sim.process(async move {
+        let g = e.await?;
+        Ok(g.0.made.borrow().len())
+    });
+    ev.succeed(Grows(ctx.clone()));
+    sim.run();
+    assert_eq!(p.value().unwrap().unwrap(), 100);
+    assert_eq!(ev.value().map(|r| r.is_ok()), Some(true));
+    assert_eq!(ctx.made.borrow().len(), 200);
+    ctx.made.borrow_mut().clear();
 }

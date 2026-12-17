@@ -234,7 +234,7 @@ impl<T: Clone + 'static> Waitable for Event<T> {
     }
     #[inline]
     fn output(&self) -> T {
-        unsafe { self.inner.st().ev(self.ev).value.get::<T>() }.clone()
+        self.inner.clone_value(self.ev)
     }
 }
 
@@ -316,7 +316,7 @@ impl<T: Clone + 'static> Waitable for Process<T> {
     }
     #[inline]
     fn output(&self) -> T {
-        unsafe { self.inner.st().ev(self.ev).value.get::<T>() }.clone()
+        self.inner.clone_value(self.ev)
     }
 }
 

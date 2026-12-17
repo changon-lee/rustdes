@@ -777,17 +777,18 @@ impl Inner {
         }
     }
 
+    /// Panic for a failed event that nothing waited for, unless it was defused.
     #[cold]
     fn unhandled(&self, ev: u32) {
         let s = self.st().ev(ev);
         if s.defused {
             return;
         }
-        let err = unsafe { s.value.get::<Error>() };
-        match s.kind {
-            EvKind::Process => panic!("dse: a process failed and nothing waited for it: {err}"),
-            _ => panic!("dse: an event failed and nothing waited for it: {err}"),
-        }
+        let what = if s.kind == EvKind::Process { "a process" } else { "an event" };
+        // A clone (no user code) to format: formatting runs the cause's
+        // `Debug`, which must not run while the slot is borrowed.
+        let err = unsafe { s.value.get::<Error>() }.clone();
+        panic!("dse: {what} failed and nothing waited for it: {err}");
     }
 
     /// Deliver a processed event to one waiter. Returns false for a stale waiter.
@@ -1036,6 +1037,14 @@ impl Inner {
         let t = st.now + delay;
         Self::push(st, t, FIRE, ev, 0);
         ev
+    }
+
+    /// A clone of the value of event `ev`, which holds a T (see `ValueBox::clone_out`).
+    #[inline(always)]
+    pub(crate) fn clone_value<T: Clone>(&self, ev: u32) -> T {
+        let value = &raw const self.st().ev(ev).value;
+        // SAFETY: typed handles call this with their T, while they keep the slot.
+        unsafe { ValueBox::clone_out::<T>(value) }
     }
 
     #[inline]
